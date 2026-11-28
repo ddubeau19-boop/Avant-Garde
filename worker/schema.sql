@@ -154,7 +154,8 @@ CREATE TABLE dossiers (
   pdf_signe_le         TEXT,
   pdf_signe_nom        TEXT,
   rapport_publie_pdf_r2 TEXT, -- PDF signé figé à la publication : ce que reçoit le syndicat
-  scenario_perso       TEXT   -- JSON : scénario de financement de l'ingénieur { taux: [% an 1, % an 2…], ensuite: % | null }
+  scenario_perso       TEXT,  -- JSON : scénario de financement de l'ingénieur { taux: [% an 1, % an 2…], ensuite: % | null }
+  reperage             TEXT   -- JSON : repérage Google Maps avant la visite — pré-tri de l'IA, tri de l'ingénieur
 );
 
 CREATE TABLE components (
@@ -233,6 +234,17 @@ CREATE TABLE photos_a_classer (
   created_by    TEXT,
   created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   empreinte     TEXT      -- dHash 64 bits (hex) calculé par le navigateur, contre les doublons
+);
+
+-- Captures Google Maps (Street View, vue satellite) déposées avant la visite :
+-- l'IA s'en sert pour pré-trier les composantes, l'ingénieur tranche.
+CREATE TABLE reperage_photos (
+  id          TEXT PRIMARY KEY,
+  dossier_id  TEXT NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+  r2_key      TEXT NOT NULL,
+  nom_fichier TEXT,
+  created_by  TEXT,
+  created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
 CREATE INDEX idx_components_dossier ON components(dossier_id);
