@@ -3571,10 +3571,12 @@ function blocsEntretien(component) {
   }
   return ENTRETIEN_PAR_CATEGORIE[component?.cat] ?? ["neutre"];
 }
-function texteEntretien(component) {
+function texteEntretien(component, taches) {
   const blocs = blocsEntretien(component).map((cle) => ENTRETIEN_BLOCS[cle]).filter(Boolean);
   const corps = paragraphes(blocs.length > 0 ? blocs : [ENTRETIEN_BLOCS.neutre]);
-  return paragraphes([corps, FERMETURE_ENTRETIEN]);
+  // Les tâches confirmées au carnet du dossier passent avant le texte générique.
+  const carnet = phraseTachesCarnet((taches ?? []).filter((t) => t.component_id === component?.id));
+  return paragraphes([carnet, corps, FERMETURE_ENTRETIEN].filter(Boolean));
 }
 // NOTE de champ de pratique réservé, placée en tête de famille (gabarit § 2.8).
 const NOTE_CHAMP_PRATIQUE = {
@@ -3698,6 +3700,14 @@ function phraseCarnet(dossier, component, documents) {
   return info?.documents?.carnet_entretien === "oui" || carnetDepose
     ? `${CARNET_REVISE}, ${reports}`
     : `${CARNET_ABSENT} De plus, selon les informations obtenues auprès de l'administration, ${reports}`;
+}
+// Le texte consigné en banque est la section entière (état + phrase de
+// carnet). Pour le réutiliser comme ÉTAT DE L'ACTIF, on retire la phrase de
+// carnet, que genFicheElement rajoute de toute façon.
+function texteEtatSansCarnet(texte) {
+  return String(texte ?? "").split("\n\n")
+    .filter((p) => !p.startsWith(CARNET_ABSENT.slice(0, 40)) && !p.startsWith(CARNET_REVISE.slice(0, 40)))
+    .join("\n\n").trim();
 }
 function etatDeterministe(component, dossier) {
   const nom = sansNotesInternes(component?.name ?? "l'élément");
@@ -4234,9 +4244,14 @@ async function genFicheElement(component, dossier, apiKey, opts = {}) {
   // correction, pas une nouvelle génération qui la contredirait.
   const retenu = String(opts.texteRetenu ?? "").trim();
   const faitsDocs = faitsDocumentairesPour(opts.documents, component);
+  // Texte déjà produit pour cette composante, réutilisé quand seule une donnée
+  // chiffrée a changé : pas de nouvel appel au modèle pour l'ÉTAT DE L'ACTIF.
+  const existant = String(opts.etatExistant ?? "").trim();
   const etat = retenu
     ? { texte: retenu, source: "valide" }
-    : await etatDeLActif(component, dossier, apiKey, ligne, opts.exemples, faitsDocs);
+    : existant
+      ? { texte: existant, source: "reutilise" }
+      : await etatDeLActif(component, dossier, apiKey, ligne, opts.exemples, faitsDocs);
   const attention = attentionSpeciale(component);
   const carnet = phraseCarnet(dossier, component, opts.documents);
   return {
@@ -4260,7 +4275,7 @@ async function genFicheElement(component, dossier, apiKey, opts = {}) {
       {
         cle: "entretien",
         titre: `COMMENTAIRES D'ENTRETIEN - ${nom}`,
-        texte: texteEntretien(component),
+        texte: texteEntretien(component, opts.taches),
         tableau: null,
         actif: true
       },
@@ -4358,7 +4373,8 @@ components.patch("/:id", async (c) => {
     "variante",
     "attributs",
     "parent_id",
-    "zones"
+    "zones",
+    "statuts"
   ]) {
     if (key in body2) {
       fields.push(`${key} = ?${fields.length + 1}`);
@@ -4376,7 +4392,7 @@ components.patch("/:id", async (c) => {
     // Les colonnes zones (zones de visite saisies à la main) et travaux_reportes
     // sont arrivées après la production : une base qui ne les a pas encore les
     // reçoit au premier usage.
-    const tardives = { zones: "zones TEXT", travaux_reportes: "travaux_reportes INTEGER NOT NULL DEFAULT 0" };
+    const tardives = { zones: "zones TEXT", travaux_reportes: "travaux_reportes INTEGER NOT NULL DEFAULT 0", statuts: "statuts TEXT" };
     const manque = /no such column: (\w+)/.exec(String(err?.message ?? err))?.[1];
     if (!manque || !(manque in tardives) || !(manque in body2)) throw err;
     await c.env.DB.prepare(`ALTER TABLE components ADD COLUMN ${tardives[manque]}`).run();
@@ -4460,17 +4476,29 @@ components.post("/:id/redaction", async (c) => {
       ORDER BY updated_at DESC LIMIT 1`
   ).bind(component.id).first();
 
-  const banque = dejaValide ? [] : await banquePour(c.env.DB, user?.company_id);
-  const exemples = dejaValide ? [] : exemplesPour(banque, component);
+  // { reutiliser: true } : une donnée chiffrée a changé (année, durée de vie,
+  // coût). On recalcule les sections déterministes et on garde le dernier
+  // ÉTAT DE L'ACTIF produit, sans repasser par le modèle.
+  const corps = await c.req.json().catch(() => ({}));
+  const precedent = !dejaValide && corps?.reutiliser
+    ? await c.env.DB.prepare(
+        `SELECT id, texte_genere FROM redactions WHERE component_id = ?1 AND texte_genere IS NOT NULL
+          ORDER BY updated_at DESC LIMIT 1`
+      ).bind(component.id).first()
+    : null;
+  const banque = dejaValide || precedent ? [] : await banquePour(c.env.DB, user?.company_id);
+  const exemples = dejaValide || precedent ? [] : exemplesPour(banque, component);
   const fiche = await genFicheElement(component, dossier, c.env.ANTHROPIC_API_KEY, {
     exemples,
     texteRetenu: dejaValide?.texte_retenu,
-    documents: await documentsPour(c.env.DB, component.dossier_id)
+    etatExistant: precedent ? texteEtatSansCarnet(precedent.texte_genere) : null,
+    documents: await documentsPour(c.env.DB, component.dossier_id),
+    taches: await tachesPour(c.env.DB, component.dossier_id, { confirmeesSeulement: true })
   });
 
   const etat = fiche.sections.find((x) => x.cle === "etat");
-  let redactionId = dejaValide?.id ?? null;
-  if (!dejaValide && etat) {
+  let redactionId = dejaValide?.id ?? precedent?.id ?? null;
+  if (!dejaValide && !precedent && etat) {
     // On consigne le texte produit même non relu : c'est la moitié du couple
     // (produit, retenu) qui rendra la correction de l'ingénieur exploitable.
     redactionId = newId("red");
@@ -4492,7 +4520,8 @@ components.post("/:id/redaction", async (c) => {
     ...fiche,
     redaction_id: redactionId,
     valide: !!dejaValide,
-    exemples_utilises: exemples.length
+    exemples_utilises: exemples.length,
+    statuts: lireStatuts(component)
   });
 });
 
@@ -23510,7 +23539,8 @@ async function generateReportDocx(ctx) {
   const fiches = await enParallele(components2, 6, (comp) => genFicheElement(comp, dossier, apiKey, {
     exemples: exemplesPour(banque, comp),
     texteRetenu: valides[comp.id],
-    documents: ctx.documents ?? []
+    documents: ctx.documents ?? [],
+    taches: ctx.taches ?? []
   }));
   const parId = new Map(components2.map((c, i) => [c.id, fiches[i]]));
   const observation = [heading("4.0 Observation des éléments")];
@@ -44115,6 +44145,16 @@ function generateReportXlsx(ctx) {
   const wb = utils.book_new();
   utils.book_append_sheet(wb, summarySheet, "Sommaire");
   utils.book_append_sheet(wb, inventorySheet, "Inventaire");
+  const nomsComposantes = new Map(components2.map((c) => [c.id, c]));
+  const carnetSheet = utils.aoa_to_sheet([
+    ["Code", "Composante", "Tâche d'entretien", "Fréquence", "Saison", "Dernière réalisation", "Prochaine échéance", "Réalisée par"],
+    ...(ctx.taches ?? []).map((t) => {
+      const cmp = nomsComposantes.get(t.component_id);
+      return [cmp?.uniformat_code ?? "", cmp?.name ?? "Immeuble", t.nom, libelleFrequence(t.frequence_mois), t.saison ?? "", t.derniere ?? "", t.prochaine ?? "", t.realise_par === "gestionnaire" ? "Gestionnaire" : t.realise_par === "entrepreneur" ? "Entrepreneur" : ""];
+    })
+  ]);
+  carnetSheet["!cols"] = [{ wch: 10 }, { wch: 34 }, { wch: 46 }, { wch: 18 }, { wch: 12 }, { wch: 18 }, { wch: 18 }, { wch: 14 }];
+  utils.book_append_sheet(wb, carnetSheet, "Carnet d'entretien");
   for (const s of projection.scenarios) {
     const sheet = utils.aoa_to_sheet([
       [`${s.code} — ${s.label}`],
@@ -44477,6 +44517,7 @@ async function buildReportContext(c) {
     banque: await banquePour(c.env.DB, dossier.company_id),
     textesValides: await textesValidesPour(c.env.DB, dossier.id),
     documents: await documentsPour(c.env.DB, dossier.id),
+    taches: await tachesPour(c.env.DB, dossier.id, { confirmeesSeulement: true }),
     engineerName: user?.name ?? "Condo Stratégis",
     signataire: user ?? null,
     apiKey: c.env.ANTHROPIC_API_KEY ?? null
@@ -44713,6 +44754,490 @@ photos.get("/:id/file", async (c) => {
     }
   });
 });
+// ============================================================================
+// RÉDACTION ASSISTÉE ET CARNET D'ENTRETIEN
+// ----------------------------------------------------------------------------
+// Ce qui sert la fiche terrain en trois onglets (Constat · Étude · Carnet) et
+// la rédaction bureau section par section :
+//   · statuts par section (components.statuts, JSON) ;
+//   · dictée répartie dans les quatre champs du relevé ;
+//   · formulations déjà employées par la firme, champ par champ ;
+//   · retouche d'un texte (concis, ton du rapport, français) ;
+//   · tâches d'entretien récurrentes (table taches_entretien) ;
+//   · vérifications du document avant la génération du Word.
+// ============================================================================
+
+// Statuts reconnus. Mobile : observation, cause_possible, delai_suggere,
+// consequences. Bureau : etat, duree_vie, entretien, attention.
+const STATUTS_SECTION = ["propose", "valide"];
+
+let tableTachesPrete = false;
+async function assurerTableTaches(db) {
+  if (tableTachesPrete || !db) return;
+  // Table arrivée après la production : créée au premier usage, comme
+  // dossier_documents.
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS taches_entretien (
+      id             TEXT PRIMARY KEY,
+      dossier_id     TEXT NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+      company_id     TEXT NOT NULL REFERENCES companies(id),
+      component_id   TEXT REFERENCES components(id) ON DELETE CASCADE,
+      nom            TEXT NOT NULL,
+      frequence_mois INTEGER,
+      saison         TEXT,
+      derniere       TEXT,
+      prochaine      TEXT,
+      realise_par    TEXT,
+      statut         TEXT NOT NULL DEFAULT 'confirmee',
+      source         TEXT NOT NULL DEFAULT 'bureau',
+      raison         TEXT,
+      created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    )`),
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_taches_dossier ON taches_entretien(dossier_id)"),
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_taches_component ON taches_entretien(component_id)")
+  ]);
+  tableTachesPrete = true;
+}
+
+const FREQUENCES_TACHE = [
+  { mois: 6, libelle: "2 fois par année" },
+  { mois: 12, libelle: "Chaque année" },
+  { mois: 24, libelle: "Aux 2 ans" },
+  { mois: 36, libelle: "Aux 3 ans" },
+  { mois: 60, libelle: "Aux 5 ans" },
+  { mois: 120, libelle: "Aux 10 ans" }
+];
+function libelleFrequence(mois) {
+  const f = FREQUENCES_TACHE.find((x) => x.mois === Number(mois));
+  if (f) return f.libelle;
+  const n = Number(mois);
+  if (!n) return "Au besoin";
+  return n % 12 === 0 ? `Aux ${n / 12} ans` : `Aux ${n} mois`;
+}
+
+// Catalogue de tâches courantes. Une règle s'applique sur le code Uniformat
+// (préfixe) ou sur le nom normalisé de la composante. Ce sont des suggestions :
+// l'ingénieur les confirme, les modifie ou les rejette.
+const CATALOGUE_TACHES = [
+  { code: /^B30/, codeSeul: true, nom: /toit|toiture|membrane|couverture/, taches: [
+    { nom: "Inspection visuelle de la membrane", frequence_mois: 12, saison: "printemps" },
+    { nom: "Nettoyage des drains de toit", frequence_mois: 6 },
+    { nom: "Réfection des scellants de solins", frequence_mois: 60 }
+  ] },
+  { code: /^B20/, nom: /fenetre|porte patio|porte fenetre/, taches: [
+    { nom: "Inspection des scellants périphériques", frequence_mois: 36 },
+    { nom: "Lubrification de la quincaillerie", frequence_mois: 24 }
+  ] },
+  { code: /^B10|^B20/, nom: /maconnerie|brique|parement/, taches: [
+    { nom: "Inspection des joints de mortier et des allèges", frequence_mois: 60 }
+  ] },
+  { code: null, nom: /balcon|garde corps|terrasse/, taches: [
+    { nom: "Inspection des garde-corps et des ancrages", frequence_mois: 12 },
+    { nom: "Inspection des dalles et membranes de balcon", frequence_mois: 36 }
+  ] },
+  { code: /^G20/, codeSeul: true, nom: /pavage|asphalte|allee/, taches: [
+    { nom: "Scellement des fissures du pavage", frequence_mois: 36 }
+  ] },
+  { code: null, nom: /chauffe eau|eau chaude|reservoir/, taches: [
+    { nom: "Vidange et inspection de l'anode", frequence_mois: 12 }
+  ] },
+  { code: null, nom: /ventilation|echangeur|vrc/, taches: [
+    { nom: "Nettoyage des filtres et des grilles", frequence_mois: 6 },
+    { nom: "Entretien des ventilateurs", frequence_mois: 12 }
+  ] },
+  { code: null, nom: /stationnement|garage/, taches: [
+    { nom: "Calibration des détecteurs de CO", frequence_mois: 24 },
+    { nom: "Nettoyage de la dalle et des drains", frequence_mois: 12 }
+  ] },
+  { code: null, nom: /gicleur|incendie|alarme|extincteur/, taches: [
+    { nom: "Inspection et essai par une entreprise certifiée", frequence_mois: 12 }
+  ] },
+  { code: null, nom: /ascenseur/, taches: [
+    { nom: "Entretien préventif par le fournisseur", frequence_mois: 1 }
+  ] },
+  { code: null, nom: /generatrice/, taches: [
+    { nom: "Essai sous charge de la génératrice", frequence_mois: 12 }
+  ] },
+  { code: null, nom: /gouttiere|descente pluviale/, taches: [
+    { nom: "Nettoyage des gouttières", frequence_mois: 6 }
+  ] },
+  { code: null, nom: /secheuse/, taches: [
+    { nom: "Nettoyage des conduits de sécheuse", frequence_mois: 12 }
+  ] },
+  { code: null, nom: /drain|egout|evacuation|sanitaire/, taches: [
+    { nom: "Inspection par caméra du drain principal", frequence_mois: 60 }
+  ] }
+];
+function normTache(s) {
+  return String(s ?? "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+}
+function tachesCatalogue(component) {
+  const code = String(component?.uniformat_code ?? "").toUpperCase();
+  const nom = normTache(`${component?.name ?? ""} ${component?.variante ?? ""}`);
+  const vues = new Set();
+  const out = [];
+  for (const regle of CATALOGUE_TACHES) {
+    // Le code seul suffit pour les familles sans ambiguïté (toiture, pavage) ;
+    // ailleurs, le nom doit aussi correspondre (B20 couvre fenêtres ET parement).
+    const parCode = regle.codeSeul && code && regle.code.test(code);
+    const parNom = regle.nom && regle.nom.test(nom);
+    if (!parCode && !parNom) continue;
+    for (const t of regle.taches) {
+      if (vues.has(t.nom)) continue;
+      vues.add(t.nom);
+      out.push({ ...t });
+    }
+  }
+  return out;
+}
+function raisonTache(component) {
+  const bits = [];
+  if (component?.install_year) bits.push(`installé ou refait en ${component.install_year}`);
+  if (component?.rating) bits.push(`cote ${component.rating} au terrain`);
+  if (component?.useful_life_years && component?.install_year) {
+    const reste = Number(component.install_year) + Number(component.useful_life_years) - new Date().getFullYear();
+    bits.push(reste >= 0 ? `durée de vie restante estimée à ${reste} an${reste > 1 ? "s" : ""}` : `durée de vie dépassée de ${-reste} an${-reste > 1 ? "s" : ""}`);
+  }
+  return bits.length ? `Tâche courante pour ce type d'élément (${bits.join(", ")}).` : "Tâche courante pour ce type d'élément.";
+}
+function prochaineEcheance(derniere, frequenceMois) {
+  const f = Number(frequenceMois);
+  if (!f) return null;
+  const m = /^(\d{4})(?:-(\d{2}))?/.exec(String(derniere ?? ""));
+  const now = new Date();
+  if (!m) return `${now.getFullYear() + 1}-01`;
+  const d = new Date(Number(m[1]), (m[2] ? Number(m[2]) : 1) - 1, 1);
+  d.setMonth(d.getMonth() + f);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+async function tachesPour(db, dossierId, opts = {}) {
+  if (!db || !dossierId) return [];
+  try {
+    await assurerTableTaches(db);
+    const res = await db.prepare(
+      `SELECT * FROM taches_entretien WHERE dossier_id = ?1 ${opts.confirmeesSeulement ? "AND statut = 'confirmee'" : "AND statut <> 'rejetee'"}
+        ORDER BY created_at ASC`
+    ).bind(dossierId).all();
+    return res.results ?? [];
+  } catch {
+    // Le carnet est un ajout : son absence ne doit jamais empêcher le rapport.
+    return [];
+  }
+}
+
+// Paragraphe ajouté en tête de COMMENTAIRES D'ENTRETIEN quand le carnet du
+// dossier contient des tâches confirmées pour la composante.
+function phraseTachesCarnet(taches) {
+  const liste = (taches ?? []).filter((t) => t.statut === "confirmee" && String(t.nom ?? "").trim());
+  if (liste.length === 0) return "";
+  const items = liste.map((t) => {
+    const freq = libelleFrequence(t.frequence_mois).toLowerCase();
+    const saison = t.saison ? `, au ${t.saison}` : "";
+    return `· ${String(t.nom).trim()} : ${freq}${saison};`;
+  });
+  return [`Les tâches suivantes sont inscrites au carnet d'entretien pour cet élément :`, ...items].join("\n");
+}
+
+function lireStatuts(component) {
+  try {
+    const o = JSON.parse(component?.statuts ?? "{}");
+    return o && typeof o === "object" && !Array.isArray(o) ? o : {};
+  } catch {
+    return {};
+  }
+}
+
+// --------------------------------------------------------------------------
+// Dictée → quatre champs du relevé (+ données de carnet mentionnées)
+// --------------------------------------------------------------------------
+async function repartirDictee(apiKey, component, transcript) {
+  const t = String(transcript ?? "").trim();
+  const repli = { observation: t, cause_possible: "", delai_suggere: "", consequences: "", install_year: null, qty: null, taches: [], source: "brut" };
+  if (!apiKey || !t) return repli;
+  const prompt = `Voici la transcription brute d'une dictée faite par un ingénieur pendant
+la visite d'un bâtiment en copropriété (étude de fonds de prévoyance et carnet
+d'entretien), au sujet de la composante « ${component?.name ?? "élément"} »${component?.uniformat_code ? ` (${component.uniformat_code})` : ""} :
+"${t}"
+
+Répartis ce qui est dit dans les champs du relevé, dans le registre professionnel
+d'une étude québécoise, en français, SANS RIEN INVENTER : un champ dont la dictée ne
+parle pas reste une chaîne vide (ou null pour les nombres).
+
+${JARGON_STYLE_GUIDE}
+
+Réponds UNIQUEMENT avec un objet JSON :
+{"observation": "ce qui est constaté, 1 à 3 phrases", "cause_possible": "cause probable, ou ''", "delai_suggere": "une valeur parmi 'à court terme', 'dans les 5 ans', 'à planifier', 'aucun suivi particulier', ou ''", "consequences": "conséquences si rien n'est fait, ou ''", "install_year": année de construction ou de réfection mentionnée (nombre) ou null, "qty": "quantité mentionnée avec son unité (ex. '1 200 m²') ou null", "taches": [{"nom": "tâche d'entretien récurrente mentionnée", "frequence_mois": nombre de mois entre deux réalisations ou null}]}`;
+  try {
+    const texte = await callClaude(apiKey, { content: prompt, maxTokens: 700 });
+    const p = extractJson(texte) ?? {};
+    const s = (v) => (typeof v === "string" ? v.trim() : "");
+    const an = Number(p.install_year);
+    return {
+      observation: s(p.observation),
+      cause_possible: s(p.cause_possible),
+      delai_suggere: s(p.delai_suggere),
+      consequences: s(p.consequences),
+      install_year: Number.isInteger(an) && an > 1800 && an <= new Date().getFullYear() ? an : null,
+      qty: s(p.qty) || null,
+      taches: Array.isArray(p.taches) ? p.taches.filter((x) => x && s(x.nom)).map((x) => ({ nom: s(x.nom), frequence_mois: Number(x.frequence_mois) || null })).slice(0, 6) : [],
+      source: "ia"
+    };
+  } catch {
+    return repli;
+  }
+}
+
+const MODES_REFORMULATION = {
+  concis: "Rends ce texte plus concis, sans perdre aucun fait.",
+  rapport: "Réécris ce texte dans le ton et le registre du rapport de la firme.",
+  corriger: "Corrige uniquement l'orthographe, la grammaire et la ponctuation, sans changer le contenu ni le style."
+};
+async function reformulerTexte(apiKey, texte, mode) {
+  const t = String(texte ?? "").trim();
+  const consigne = MODES_REFORMULATION[mode];
+  if (!apiKey || !t || !consigne) return { texte: t, source: "inchange" };
+  const prompt = `${consigne}
+N'ajoute aucune information absente du texte d'origine.
+
+${mode === "rapport" ? JARGON_STYLE_GUIDE + "\n\n" : ""}Texte :
+"${t}"
+
+Réponds uniquement avec le texte réécrit, sans guillemets ni préambule.`;
+  try {
+    const sortie = (await callClaude(apiKey, { content: prompt, maxTokens: 600 })).trim();
+    return { texte: sortie || t, source: sortie ? "ia" : "inchange" };
+  } catch {
+    return { texte: t, source: "inchange" };
+  }
+}
+
+// --------------------------------------------------------------------------
+// Vérifications automatiques du document
+// --------------------------------------------------------------------------
+const PAIRES_TERMINOLOGIE = [
+  ["calfeutrant", "scellant"],
+  ["thermos", "unité scellée"],
+  ["gypse", "placoplâtre"]
+];
+async function verificationsDossier(db, dossier) {
+  const comps = (await db.prepare("SELECT * FROM components WHERE dossier_id = ?1 ORDER BY sort_order ASC, created_at ASC").bind(dossier.id).all()).results ?? [];
+  const textes = {};
+  try {
+    const res = await db.prepare(
+      `SELECT component_id, COALESCE(NULLIF(TRIM(texte_retenu), ''), texte_genere) AS texte
+         FROM redactions WHERE dossier_id = ?1 ORDER BY updated_at ASC`
+    ).bind(dossier.id).all();
+    for (const r of res.results ?? []) if (r.texte) textes[r.component_id] = r.texte;
+  } catch {}
+  const out = [];
+  for (const c of comps) {
+    const ref = { component_id: c.id, name: c.name, uniformat_code: c.uniformat_code ?? null };
+    if (!c.done) out.push({ ...ref, type: "non_documentee", gravite: "bloquant", message: "Composante non documentée au terrain." });
+    if (c.replacement_cost == null) out.push({ ...ref, type: "donnee_manquante", champ: "replacement_cost", gravite: "bloquant", message: "Coût de remplacement manquant : exclue de la projection du fonds." });
+    if (c.useful_life_years == null) out.push({ ...ref, type: "donnee_manquante", champ: "useful_life_years", gravite: "bloquant", message: "Durée de vie utile manquante : exclue de la projection du fonds." });
+    const texte = String(textes[c.id] ?? "").toLowerCase();
+    if (texte && c.rating != null) {
+      const ditBon = /bon (é|e)tat|aucune d(é|e)ficience/.test(texte) && !/passable|mauvais|devanc|remplacement requis/.test(texte);
+      const ditMauvais = /mauvais (é|e)tat|remplacement requis|d(é|e)t(é|e)rior/.test(texte);
+      if (c.rating >= 3 && ditBon) out.push({ ...ref, type: "incoherence", gravite: "attention", message: `Cote ${c.rating} au terrain, mais le texte décrit un bon état.` });
+      if (c.rating === 1 && ditMauvais) out.push({ ...ref, type: "incoherence", gravite: "attention", message: "Cote 1 au terrain, mais le texte décrit une détérioration." });
+    }
+  }
+  for (const [a, b] of PAIRES_TERMINOLOGIE) {
+    const avecA = Object.values(textes).filter((t) => t.toLowerCase().includes(a)).length;
+    const avecB = Object.values(textes).filter((t) => t.toLowerCase().includes(b)).length;
+    if (avecA && avecB) out.push({ type: "terminologie", gravite: "info", termes: [a, b], message: `« ${a} » (${avecA} texte${avecA > 1 ? "s" : ""}) et « ${b} » (${avecB} texte${avecB > 1 ? "s" : ""}) désignent peut-être le même produit.` });
+  }
+  return out;
+}
+
+// --------------------------------------------------------------------------
+// Routes : composantes
+// --------------------------------------------------------------------------
+components.post("/:id/dictee", async (c) => {
+  const component = await getOwnedComponent(c, c.req.param("id"));
+  if (!component) return c.json({ error: "composante introuvable" }, 404);
+  const body2 = await c.req.json().catch(() => ({}));
+  const transcript = String(body2.transcript ?? "").trim();
+  if (!transcript) return c.json({ error: "transcript requis" }, 400);
+  const proposition = await repartirDictee(c.env.ANTHROPIC_API_KEY, component, transcript);
+  // La transcription est conservée telle quelle : le bureau la relit à côté
+  // du texte rédigé.
+  await c.env.DB.prepare(
+    `UPDATE components SET note = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?2`
+  ).bind(transcript, component.id).run();
+  return c.json({ ...proposition, transcript });
+});
+
+// Formulations déjà employées par la firme pour ce champ, sur le même code
+// Uniformat (à défaut, le même nom de composante). Cloisonné par entreprise.
+components.get("/:id/suggestions", async (c) => {
+  const user = await getCurrentUser(c);
+  const component = await getOwnedComponent(c, c.req.param("id"));
+  if (!component) return c.json({ error: "composante introuvable" }, 404);
+  const champ = c.req.query("champ");
+  if (!["observation", "cause_possible", "consequences"].includes(champ)) return c.json({ error: "champ invalide" }, 400);
+  const code = String(component.uniformat_code ?? "").trim();
+  const res = await c.env.DB.prepare(
+    `SELECT TRIM(cmp.${champ}) AS texte, COUNT(DISTINCT cmp.dossier_id) AS n
+       FROM components cmp JOIN dossiers d ON d.id = cmp.dossier_id
+      WHERE d.company_id = ?1 AND cmp.id <> ?2
+        AND cmp.${champ} IS NOT NULL AND LENGTH(TRIM(cmp.${champ})) >= 12
+        AND ${code ? "cmp.uniformat_code = ?3" : "LOWER(cmp.name) = LOWER(?3)"}
+      GROUP BY TRIM(cmp.${champ})
+      ORDER BY n DESC, MAX(cmp.updated_at) DESC
+      LIMIT 5`
+  ).bind(user.company_id, component.id, code || component.name).all();
+  return c.json({ champ, suggestions: (res.results ?? []).map((r) => ({ texte: r.texte, etudes: r.n })) });
+});
+
+components.post("/:id/reformuler", async (c) => {
+  const component = await getOwnedComponent(c, c.req.param("id"));
+  if (!component) return c.json({ error: "composante introuvable" }, 404);
+  const body2 = await c.req.json().catch(() => ({}));
+  if (!MODES_REFORMULATION[body2.mode]) return c.json({ error: "mode invalide (concis, rapport, corriger)" }, 400);
+  if (!String(body2.texte ?? "").trim()) return c.json({ error: "texte requis" }, 400);
+  return c.json(await reformulerTexte(c.env.ANTHROPIC_API_KEY, body2.texte, body2.mode));
+});
+
+components.get("/:id/taches", async (c) => {
+  const component = await getOwnedComponent(c, c.req.param("id"));
+  if (!component) return c.json({ error: "composante introuvable" }, 404);
+  const taches = (await tachesPour(c.env.DB, component.dossier_id)).filter((t) => t.component_id === component.id);
+  const deja = new Set(taches.map((t) => normTache(t.nom)));
+  const suggestions = tachesCatalogue(component).filter((t) => !deja.has(normTache(t.nom)));
+  return c.json({ taches, suggestions, frequences: FREQUENCES_TACHE });
+});
+
+// --------------------------------------------------------------------------
+// Routes : dossiers
+// --------------------------------------------------------------------------
+dossiers.get("/:id/taches", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  return c.json({ taches: await tachesPour(c.env.DB, dossier.id), frequences: FREQUENCES_TACHE });
+});
+
+async function insererTache(db, dossier, body2, defauts = {}) {
+  const nom = String(body2.nom ?? "").trim().slice(0, 200);
+  if (!nom) return null;
+  if (body2.component_id) {
+    const cmp = await db.prepare("SELECT id FROM components WHERE id = ?1 AND dossier_id = ?2").bind(body2.component_id, dossier.id).first();
+    if (!cmp) return null;
+  }
+  const id = newId("tch");
+  const frequence = body2.frequence_mois == null || body2.frequence_mois === "" ? null : Number(body2.frequence_mois) || null;
+  const statut = ["confirmee", "suggeree", "rejetee"].includes(body2.statut) ? body2.statut : (defauts.statut ?? "confirmee");
+  const source = ["terrain", "bureau", "catalogue", "ia"].includes(body2.source) ? body2.source : (defauts.source ?? "bureau");
+  const derniere = body2.derniere ? String(body2.derniere).slice(0, 20) : null;
+  const prochaine = body2.prochaine ? String(body2.prochaine).slice(0, 20) : prochaineEcheance(derniere, frequence);
+  await db.prepare(
+    `INSERT INTO taches_entretien (id, dossier_id, company_id, component_id, nom, frequence_mois, saison, derniere, prochaine, realise_par, statut, source, raison)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`
+  ).bind(
+    id, dossier.id, dossier.company_id, body2.component_id ?? null, nom, frequence,
+    body2.saison ? String(body2.saison).slice(0, 40) : null, derniere, prochaine,
+    ["gestionnaire", "entrepreneur"].includes(body2.realise_par) ? body2.realise_par : null,
+    statut, source, body2.raison ? String(body2.raison).slice(0, 500) : null
+  ).run();
+  return db.prepare("SELECT * FROM taches_entretien WHERE id = ?1").bind(id).first();
+}
+
+dossiers.post("/:id/taches", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  await assurerTableTaches(c.env.DB);
+  const body2 = await c.req.json().catch(() => ({}));
+  const tache = await insererTache(c.env.DB, dossier, body2);
+  if (!tache) return c.json({ error: "nom requis, ou composante hors du dossier" }, 400);
+  return c.json(tache, 201);
+});
+
+// Remplit le carnet de suggestions du catalogue pour les composantes qui n'ont
+// pas encore ces tâches. Rien n'est confirmé : l'ingénieur tranche.
+dossiers.post("/:id/taches/suggerer", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  await assurerTableTaches(c.env.DB);
+  const comps = (await c.env.DB.prepare("SELECT * FROM components WHERE dossier_id = ?1").bind(dossier.id).all()).results ?? [];
+  const toutes = (await c.env.DB.prepare("SELECT component_id, nom FROM taches_entretien WHERE dossier_id = ?1").bind(dossier.id).all()).results ?? [];
+  const deja = new Set(toutes.map((t) => `${t.component_id}|${normTache(t.nom)}`));
+  const ajoutees = [];
+  for (const cmp of comps) {
+    if (cmp.rating == null && !cmp.done) continue;
+    for (const t of tachesCatalogue(cmp)) {
+      const cle = `${cmp.id}|${normTache(t.nom)}`;
+      if (deja.has(cle)) continue;
+      deja.add(cle);
+      const tache = await insererTache(c.env.DB, dossier, { ...t, component_id: cmp.id, raison: raisonTache(cmp) }, { statut: "suggeree", source: "catalogue" });
+      if (tache) ajoutees.push(tache);
+    }
+  }
+  return c.json({ ajoutees: ajoutees.length, taches: await tachesPour(c.env.DB, dossier.id) });
+});
+
+dossiers.get("/:id/verifications", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  return c.json({ verifications: await verificationsDossier(c.env.DB, dossier) });
+});
+
+// --------------------------------------------------------------------------
+// Routes : tâches
+// --------------------------------------------------------------------------
+const tachesRoutes = new Hono();
+async function getOwnedTache(c, id) {
+  const user = await getCurrentUser(c);
+  if (!user) return null;
+  await assurerTableTaches(c.env.DB);
+  return c.env.DB.prepare("SELECT * FROM taches_entretien WHERE id = ?1 AND company_id = ?2").bind(id, user.company_id).first();
+}
+tachesRoutes.patch("/:id", async (c) => {
+  const tache = await getOwnedTache(c, c.req.param("id"));
+  if (!tache) return c.json({ error: "tâche introuvable" }, 404);
+  const body2 = await c.req.json().catch(() => ({}));
+  const fields = [];
+  const values = [];
+  const permis = {
+    nom: (v) => String(v ?? "").trim().slice(0, 200) || null,
+    frequence_mois: (v) => (v == null || v === "" ? null : Number(v) || null),
+    saison: (v) => (v ? String(v).slice(0, 40) : null),
+    derniere: (v) => (v ? String(v).slice(0, 20) : null),
+    prochaine: (v) => (v ? String(v).slice(0, 20) : null),
+    realise_par: (v) => (["gestionnaire", "entrepreneur"].includes(v) ? v : null),
+    statut: (v) => (["confirmee", "suggeree", "rejetee"].includes(v) ? v : tache.statut)
+  };
+  for (const [cle, fn] of Object.entries(permis)) {
+    if (!(cle in body2)) continue;
+    const v = fn(body2[cle]);
+    if (cle === "nom" && !v) return c.json({ error: "nom requis" }, 400);
+    fields.push(`${cle} = ?${fields.length + 1}`);
+    values.push(v);
+  }
+  // Une dernière réalisation ou une fréquence modifiée recalcule l'échéance,
+  // sauf si la prochaine date est donnée explicitement.
+  if (!("prochaine" in body2) && ("derniere" in body2 || "frequence_mois" in body2)) {
+    const derniere = "derniere" in body2 ? permis.derniere(body2.derniere) : tache.derniere;
+    const freq = "frequence_mois" in body2 ? permis.frequence_mois(body2.frequence_mois) : tache.frequence_mois;
+    fields.push(`prochaine = ?${fields.length + 1}`);
+    values.push(prochaineEcheance(derniere, freq));
+  }
+  if (!fields.length) return c.json({ error: "aucun champ à mettre à jour" }, 400);
+  values.push(tache.id);
+  await c.env.DB.prepare(
+    `UPDATE taches_entretien SET ${fields.join(", ")}, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?${values.length}`
+  ).bind(...values).run();
+  return c.json(await c.env.DB.prepare("SELECT * FROM taches_entretien WHERE id = ?1").bind(tache.id).first());
+});
+tachesRoutes.delete("/:id", async (c) => {
+  const tache = await getOwnedTache(c, c.req.param("id"));
+  if (!tache) return c.json({ error: "tâche introuvable" }, 404);
+  await c.env.DB.prepare("DELETE FROM taches_entretien WHERE id = ?1").bind(tache.id).run();
+  return c.json({ ok: true });
+});
+
 globalThis.process = _process;
 globalThis.console = workerdConsole;
 const app = new Hono();
@@ -44729,6 +45254,7 @@ app.route("/api/companies", companies);
 app.route("/api/dossiers", dossiers);
 app.route("/api/components", components);
 app.route("/api/photos", photos);
+app.route("/api/taches", tachesRoutes);
 app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 const index = {
   fetch: app.fetch

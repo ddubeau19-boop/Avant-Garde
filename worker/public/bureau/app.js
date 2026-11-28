@@ -134,7 +134,7 @@ const IMM_OUI_NON = { oui: 'Oui', non: 'Non', nd: 'nd' };
 // ---------------------------------------------------------------
 const state = {
   booting: true,
-  screen: 'login', // login | dossiers | revision | publier | reviewIA
+  screen: 'login', // login | dossiers | revision | publier | redaction | carnet
   token: null,
   user: null,
 
@@ -176,6 +176,26 @@ const state = {
 
   publishing: false,
   publishError: null,
+
+  dossierTab: 'apercu',    // apercu | fonds : contenu de l'écran du dossier
+  verifs: null,            // GET /api/dossiers/:id/verifications
+  verifsLoading: false,
+  bloquantsTous: false,
+  redMode: 'composante',   // composante | document
+  redFiltre: 'afaire',     // afaire | tout
+  redSearch: '',
+  redPanel: 'terrain',     // terrain | donnees | sources
+  secDrafts: {},           // 'id|cle' -> texte d'une section corrigée à la main
+  retoucheBusy: null,
+  docGenBusy: null,        // { fait, total } : génération des textes manquants
+  taches: [],              // tâches du carnet d'entretien du dossier
+  tachesLoaded: false,
+  tachesLoading: false,
+  tachesError: null,
+  tacheSel: null,
+  tacheNew: null,
+  carnetView: 'plan',      // plan | liste | confirmer
+  suggestBusy: false,
 
   documents: [],           // documents du CA déposés pour ce dossier
   docCategories: {},
@@ -493,8 +513,22 @@ async function openDossier(id) {
   state.docExpanded = {};
   state.docUploads = [];
   state.docBusy = {};
+  state.dossierTab = 'apercu';
+  state.verifs = null;
+  state.bloquantsTous = false;
+  state.redMode = 'composante';
+  state.redSearch = '';
+  state.secDrafts = {};
+  state.docGenBusy = null;
+  state.taches = [];
+  state.tachesLoaded = false;
+  state.tacheSel = null;
+  state.tacheNew = null;
+  state.carnetView = 'plan';
   loadDocuments(id);
   await loadDossierDetail(id);
+  loadVerifications();
+  loadTaches();
 }
 
 async function loadDossierDetail(id) {
@@ -658,14 +692,419 @@ function revokeReviewPhotos() {
   state.reviewPhotos = [];
 }
 function leaveReviewIA() {
-  if (state.screen === 'reviewIA') revokeReviewPhotos();
+  if (state.screen === 'redaction') revokeReviewPhotos();
 }
 
 function goReviewIA() {
-  state.screen = 'reviewIA';
-  state.reviewIdx = 0;
+  goRedaction();
+}
+// ---------------------------------------------------------------
+// Parcours du dossier en étapes · rédaction · carnet d'entretien
+// ---------------------------------------------------------------
+
+// Sections du rapport, dans l'ordre du gabarit.
+const SECTIONS_RAPPORT = ['etat', 'duree_vie', 'entretien', 'attention'];
+const SECTION_LIBELLES = { etat: "État de l'actif", duree_vie: 'Durée de vie', entretien: 'Entretien', attention: 'Attention spéciale' };
+
+const FREQUENCES = [
+  { mois: 6, libelle: '2 fois par année' },
+  { mois: 12, libelle: 'Chaque année' },
+  { mois: 24, libelle: 'Aux 2 ans' },
+  { mois: 36, libelle: 'Aux 3 ans' },
+  { mois: 60, libelle: 'Aux 5 ans' },
+  { mois: 120, libelle: 'Aux 10 ans' },
+];
+function libelleFrequence(mois) {
+  const f = FREQUENCES.find(x => x.mois === Number(mois));
+  if (f) return f.libelle;
+  const n = Number(mois);
+  if (!n) return 'Au besoin';
+  return n % 12 === 0 ? `Aux ${n / 12} ans` : `Aux ${n} mois`;
+}
+
+function compStatuts(c) { return parseJsonObject(c && c.statuts); }
+
+// État d'une composante dans le sommaire de rédaction.
+function etatRedaction(c) {
+  if (c.confirmed === 1) return 'valide';
+  if (c.replacement_cost == null || c.useful_life_years == null || !c.done) return 'manquant';
+  return 'a_valider';
+}
+
+function compteRedaction() {
+  const comps = state.components;
+  const valides = comps.filter(c => c.confirmed === 1).length;
+  const manquants = comps.filter(c => etatRedaction(c) === 'manquant').length;
+  return { total: comps.length, valides, manquants, aValider: comps.length - valides - manquants };
+}
+
+/* ---------- Vérifications (bloquants, incohérences, terminologie) ---------- */
+
+async function loadVerifications() {
+  if (!state.dossierId) return;
+  const id = state.dossierId;
+  state.verifsLoading = true;
+  try {
+    const data = await apiJson(`/api/dossiers/${id}/verifications`);
+    if (state.dossierId !== id) return;
+    state.verifs = (data && data.verifications) || [];
+  } catch (e) {
+    state.verifs = state.verifs || [];
+  }
+  state.verifsLoading = false;
+  render();
+}
+
+/* ---------- Rédaction : sélection, sections, validation ---------- */
+
+function goRedaction(compId) {
+  leaveReviewIA();
+  state.screen = 'redaction';
+  const list = orderedComponents();
+  let idx = compId ? list.findIndex(c => String(c.id) === String(compId)) : -1;
+  if (idx < 0) idx = list.findIndex(c => c.confirmed !== 1);
+  state.reviewIdx = Math.max(0, idx);
+  state.redPanel = 'terrain';
+  if (!state.verifs) loadVerifications();
+  if (!state.tachesLoaded) loadTaches();
   loadCurrentReviewComponent();
 }
+
+function currentRedComp() {
+  return orderedComponents()[state.reviewIdx] || null;
+}
+
+function selectRedComp(id) {
+  const idx = orderedComponents().findIndex(c => String(c.id) === String(id));
+  if (idx < 0) return;
+  state.redMode = 'composante';
+  rvGoTo(idx);
+}
+
+// Brouillons de sections modifiées à la main : clé « id|cle ».
+function draftKey(compId, cle) { return compId + '|' + cle; }
+
+function sectionTexte(c, sec) {
+  const k = draftKey(c.id, sec.cle);
+  return Object.prototype.hasOwnProperty.call(state.secDrafts, k) ? state.secDrafts[k] : (sec.texte || '');
+}
+
+function sectionModifiee(c, sec) {
+  const k = draftKey(c.id, sec.cle);
+  return Object.prototype.hasOwnProperty.call(state.secDrafts, k) && state.secDrafts[k] !== (sec.texte || '');
+}
+
+function sectionStatut(c, cle) {
+  if (c.confirmed === 1) return 'valide';
+  return compStatuts(c)[cle] === 'valide' ? 'valide' : 'a_valider';
+}
+
+function sectionsActives(r) {
+  return orderedSections(r && r.sections).filter(s => s && s.actif !== false);
+}
+
+// Valide une section. Quand toutes les sections actives le sont, la
+// composante est confirmée (même effet que « Tout valider »), sans changer
+// de composante.
+async function validerSectionRapport(cle) {
+  const c = currentRedComp();
+  const r = state.redaction;
+  if (!c || !r) return;
+  const st = compStatuts(c);
+  st[cle] = 'valide';
+  const restantes = sectionsActives(r).filter(s => st[s.cle] !== 'valide');
+  if (!restantes.length) { await confirmerComposante({ avancer: false }); return; }
+  await patchComponent(c.id, { statuts: JSON.stringify(st) });
+}
+
+// Texte complet de la composante, sections dans l'ordre, pour la note de
+// révision (même format qu'auparavant).
+function noteRedaction(c, r) {
+  const parts = orderedSections(r && r.sections).filter(s => s && s.actif !== false).map(s => {
+    const titre = s.titre || '';
+    const txt = String(sectionTexte(c, s) || '').trim();
+    return (titre ? titre + '\n' : '') + txt;
+  }).filter(Boolean);
+  return parts.length ? parts.join('\n\n') : null;
+}
+
+async function confirmerComposante(opts) {
+  opts = opts || {};
+  const c = currentRedComp();
+  const r = state.redaction;
+  if (!c) return;
+  const st = compStatuts(c);
+  (r ? sectionsActives(r) : []).forEach(s => { st[s.cle] = 'valide'; });
+  const body = { confirmed: 1, statuts: JSON.stringify(st) };
+  const note = r ? noteRedaction(c, r) : null;
+  if (note) body.note = note;
+  state.saveStatus = 'saving';
+  render();
+  try {
+    await apiJson(`/api/components/${c.id}`, { method: 'PATCH', body: JSON.stringify(body) });
+    // Seul l'ÉTAT DE L'ACTIF alimente la banque (seule sous-section rédigée par le modèle).
+    const etatSec = r && orderedSections(r.sections).find(s => s && s.cle === 'etat');
+    const etat = etatSec ? String(sectionTexte(c, etatSec) || '').trim() : '';
+    if (etat.length >= 40) {
+      try {
+        await apiJson(`/api/components/${c.id}/redaction`, { method: 'PATCH', body: JSON.stringify({ texte_retenu: etat, valide: true }) });
+        state.banqueDirty = true;
+        // Le texte validé fait foi : la prochaine lecture le ressert tel quel.
+        if (state.redactionCache[c.id]) {
+          state.redactionCache[c.id] = Object.assign({}, state.redactionCache[c.id], {
+            sections: state.redactionCache[c.id].sections.map(s => s.cle === 'etat' ? Object.assign({}, s, { texte: etat }) : s),
+            source: 'valide',
+          });
+        }
+      } catch (e) { console.warn('banque de rédactions :', e && e.message); }
+    }
+    state.components = state.components.map(x => String(x.id) === String(c.id) ? Object.assign({}, x, body) : x);
+    SECTIONS_RAPPORT.forEach(k => { delete state.secDrafts[draftKey(c.id, k)]; });
+    state.saveStatus = 'saved';
+  } catch (e) {
+    state.saveStatus = 'error';
+    state.revisionFlashError = e.message || "Échec de l'enregistrement.";
+  }
+  if (opts.avancer === false) { render(); return; }
+  // Suivante : la prochaine composante non confirmée, sinon la suivante dans l'ordre.
+  const list = orderedComponents();
+  const apres = list.slice(state.reviewIdx + 1).concat(list.slice(0, state.reviewIdx));
+  const next = apres.find(x => x.confirmed !== 1);
+  if (next) rvGoTo(list.indexOf(next));
+  else { state.reviewIdx = list.length; render(); }
+}
+
+function restaurerVersionIA(cle) {
+  const c = currentRedComp();
+  if (!c) return;
+  delete state.secDrafts[draftKey(c.id, cle)];
+  render();
+}
+
+async function retoucherSection(cle, mode) {
+  const c = currentRedComp();
+  const r = state.redaction;
+  if (!c || !r || state.retoucheBusy) return;
+  const sec = orderedSections(r.sections).find(s => s.cle === cle);
+  const texte = sec ? String(sectionTexte(c, sec)).trim() : '';
+  if (!texte) return;
+  state.retoucheBusy = cle + '|' + mode;
+  render();
+  try {
+    const out = await apiJson(`/api/components/${c.id}/reformuler`, { method: 'POST', body: JSON.stringify({ texte, mode }) });
+    if (out && out.source === 'inchange') state.revisionFlashError = "IA indisponible : le texte n'a pas été retouché.";
+    else if (out && out.texte) state.secDrafts[draftKey(c.id, cle)] = out.texte;
+  } catch (e) {
+    state.revisionFlashError = e.message || 'La retouche a échoué.';
+  }
+  state.retoucheBusy = null;
+  render();
+}
+
+// Donnée chiffrée corrigée depuis la rédaction : on enregistre, on recalcule
+// le fonds et on régénère les sections déterministes sans repasser par l'IA.
+async function saveDonneeRedaction(field, raw) {
+  const c = currentRedComp();
+  if (!c) return;
+  const v = field === 'install_year' ? parseYear(raw) : parseNum(raw);
+  if ((c[field] == null ? null : Number(c[field])) === v) return;
+  await patchComponent(c.id, { [field]: v }, { refetchProjection: true });
+  await regenererSansIA(c.id);
+  loadVerifications();
+}
+
+async function regenererSansIA(compId) {
+  try {
+    const res = await apiRaw(`/api/components/${compId}/redaction`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reutiliser: true }) });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data || !Array.isArray(data.sections)) return;
+    state.redactionCache[compId] = data;
+    const cur = currentRedComp();
+    if (cur && String(cur.id) === String(compId)) state.redaction = data;
+    render();
+  } catch (e) { /* le texte précédent reste affiché */ }
+}
+
+async function setCoteRapport(cote) {
+  const c = currentRedComp();
+  if (!c) return;
+  const actuelle = coteRapportInfo(state.redaction && state.redaction.coteRapport);
+  if (actuelle && actuelle.key === cote) return;
+  const rating = cote === 'Bon' ? (c.rating === 2 ? 2 : 1) : cote === 'Passable' ? 3 : 4;
+  await patchComponent(c.id, { rating }, { refetchProjection: true });
+  await regenererSansIA(c.id);
+  loadVerifications();
+}
+
+// Mode document : génère les textes absents du cache, quelques-uns à la fois.
+async function genererTextesManquants() {
+  if (state.docGenBusy) return;
+  const todo = orderedComponents().filter(c => !state.redactionCache[c.id] && c.done);
+  if (!todo.length) return;
+  state.docGenBusy = { fait: 0, total: todo.length };
+  render();
+  let i = 0;
+  const ouvrier = async () => {
+    while (i < todo.length && state.docGenBusy) {
+      const c = todo[i++];
+      try {
+        const res = await apiRaw(`/api/components/${c.id}/redaction`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
+        const data = res.ok ? await res.json() : null;
+        if (data && Array.isArray(data.sections)) state.redactionCache[c.id] = data;
+      } catch (e) { /* on passe à la suivante */ }
+      if (state.docGenBusy) { state.docGenBusy.fait++; render(); }
+    }
+  };
+  await Promise.all([ouvrier(), ouvrier(), ouvrier()]);
+  state.docGenBusy = null;
+  render();
+  loadVerifications();
+}
+
+async function confirmerDepuisDocument(id) {
+  const c = componentById(id);
+  const r = state.redactionCache[id];
+  if (!c) return;
+  const st = compStatuts(c);
+  (r ? sectionsActives(r) : []).forEach(s => { st[s.cle] = 'valide'; });
+  const body = { confirmed: 1, statuts: JSON.stringify(st) };
+  if (r) {
+    const note = noteRedaction(c, r);
+    if (note) body.note = note;
+  }
+  await patchComponent(id, body);
+  const etatSec = r && orderedSections(r.sections).find(s => s && s.cle === 'etat');
+  const etat = etatSec ? String(sectionTexte(c, etatSec) || '').trim() : '';
+  if (etat.length >= 40) {
+    apiJson(`/api/components/${id}/redaction`, { method: 'PATCH', body: JSON.stringify({ texte_retenu: etat, valide: true }) }).catch(() => {});
+  }
+}
+
+/* ---------- Carnet d'entretien ---------- */
+
+async function loadTaches() {
+  if (!state.dossierId) return;
+  const id = state.dossierId;
+  state.tachesLoading = true;
+  render();
+  try {
+    const data = await apiJson(`/api/dossiers/${id}/taches`);
+    if (state.dossierId !== id) return;
+    state.taches = (data && data.taches) || [];
+    state.tachesLoaded = true;
+  } catch (e) {
+    state.tachesError = e.message || 'Impossible de charger le carnet.';
+  }
+  state.tachesLoading = false;
+  render();
+}
+
+function goCarnet() {
+  if (!state.dossierId) return;
+  leaveReviewIA();
+  state.screen = 'carnet';
+  state.tacheSel = null;
+  state.tacheNew = null;
+  loadTaches();
+}
+
+async function suggererTaches() {
+  if (state.suggestBusy) return;
+  state.suggestBusy = true; render();
+  try {
+    const data = await apiJson(`/api/dossiers/${state.dossierId}/taches/suggerer`, { method: 'POST', body: '{}' });
+    state.taches = (data && data.taches) || state.taches;
+    state.carnetView = 'confirmer';
+  } catch (e) {
+    state.revisionFlashError = e.message || 'Les suggestions ont échoué.';
+  }
+  state.suggestBusy = false;
+  render();
+}
+
+function tacheFormValues() {
+  const val = id => { const el = document.getElementById(id); return el ? el.value : undefined; };
+  const rp = document.querySelector('[data-role="tache-realise"].on');
+  return {
+    nom: (val('tkNom') || '').trim(),
+    component_id: val('tkComp') || null,
+    frequence_mois: val('tkFreq') ? Number(val('tkFreq')) : null,
+    derniere: (val('tkDerniere') || '').trim() || null,
+    prochaine: (val('tkProchaine') || '').trim() || null,
+    realise_par: rp ? rp.getAttribute('data-val') : null,
+  };
+}
+
+async function saveTache(statut) {
+  const v = tacheFormValues();
+  if (!v.nom) { state.revisionFlashError = 'Nommez la tâche.'; render(); return; }
+  try {
+    if (state.tacheNew) {
+      const body = Object.assign({}, v, { statut: statut || 'confirmee', source: 'bureau' });
+      const t = await apiJson(`/api/dossiers/${state.dossierId}/taches`, { method: 'POST', body: JSON.stringify(body) });
+      state.tacheNew = null;
+      state.tacheSel = t && t.id;
+    } else if (state.tacheSel) {
+      const body = Object.assign({}, v);
+      delete body.component_id;
+      if (statut) body.statut = statut;
+      // Une échéance laissée vide est recalculée par le serveur.
+      if (!body.prochaine) delete body.prochaine;
+      await apiJson(`/api/taches/${state.tacheSel}`, { method: 'PATCH', body: JSON.stringify(body) });
+      if (statut === 'rejetee') state.tacheSel = null;
+    }
+    await loadTaches();
+  } catch (e) {
+    state.revisionFlashError = e.message || "La tâche n'a pas pu être enregistrée.";
+    render();
+  }
+}
+
+async function supprimerTache() {
+  if (!state.tacheSel) return;
+  try {
+    await apiJson(`/api/taches/${state.tacheSel}`, { method: 'DELETE' });
+    state.tacheSel = null;
+    await loadTaches();
+  } catch (e) {
+    state.revisionFlashError = e.message || 'Suppression impossible.';
+    render();
+  }
+}
+
+async function confirmerToutesSuggestions() {
+  const sugg = state.taches.filter(t => t.statut === 'suggeree');
+  for (const t of sugg) {
+    try { await apiJson(`/api/taches/${t.id}`, { method: 'PATCH', body: JSON.stringify({ statut: 'confirmee' }) }); } catch (e) { /* on continue */ }
+  }
+  await loadTaches();
+}
+
+// Années où une tâche tombe, à partir de sa prochaine échéance et de sa fréquence.
+function anneesTache(t, annees) {
+  const f = Number(t.frequence_mois);
+  const m = /^(\d{4})(?:-(\d{2}))?/.exec(String(t.prochaine || ''));
+  const out = {};
+  if (!m) return out;
+  let y = Number(m[1]), mo = m[2] ? Number(m[2]) : 1;
+  const fin = annees[annees.length - 1];
+  let garde = 0;
+  while (y <= fin && garde++ < 400) {
+    if (y >= annees[0]) out[y] = (out[y] || 0) + 1;
+    if (!f) break;
+    mo += f;
+    while (mo > 12) { mo -= 12; y++; }
+  }
+  return out;
+}
+
+function formatMoneyCompact(n) {
+  if (n == null || isNaN(n)) return '—';
+  if (Math.abs(n) >= 1000000) return (n / 1000000).toLocaleString('fr-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' M$';
+  return fmt(n) + ' $';
+}
+
 
 function loadCurrentReviewComponent() {
   state.attentionOpen = false;
@@ -757,64 +1196,6 @@ function rvGoTo(idx) {
 }
 function rvPrev() { if (state.reviewIdx > 0) rvGoTo(state.reviewIdx - 1); }
 function rvSkip() { rvGoTo(state.reviewIdx + 1); }
-
-// Le texte corrigé par l'ingénieur dans la carte est renvoyé tel quel dans `note`.
-function collectRedactionNote() {
-  const cardEl = document.querySelector('.rvia-card');
-  if (!cardEl) return null;
-  const parts = [];
-  cardEl.querySelectorAll('[data-sec-text]').forEach(el => {
-    const title = el.getAttribute('data-sec-title') || '';
-    const txt = el.textContent.trim();
-    if (!txt && !title) return;
-    parts.push((title ? title + '\n' : '') + txt);
-  });
-  if (!parts.length) return null;
-  return parts.join('\n\n');
-}
-
-// Seul l'ÉTAT DE L'ACTIF alimente la banque : c'est la seule sous-section
-// rédigée par le modèle. Les trois autres sont déduites des données.
-function collectEtatText() {
-  const el = document.querySelector('.rvia-card [data-sec-cle="etat"]');
-  const txt = el ? el.textContent.trim() : '';
-  return txt.length >= 40 ? txt : null;
-}
-
-async function rvConfirm() {
-  const list = orderedComponents();
-  const comp = list[state.reviewIdx];
-  if (!comp) return;
-  const body = { confirmed: 1 };
-  const note = collectRedactionNote();
-  if (note) body.note = note;
-  state.saveStatus = 'saving';
-  render();
-  try {
-    await apiJson(`/api/components/${comp.id}`, { method: 'PATCH', body: JSON.stringify(body) });
-    // Confirmer, c'est l'ingénieur qui dit « ce texte est juste ». C'est cette
-    // version-là qui servira d'exemple aux études suivantes de son entreprise.
-    const etat = collectEtatText();
-    if (etat) {
-      try {
-        await apiJson(`/api/components/${comp.id}/redaction`, {
-          method: 'PATCH', body: JSON.stringify({ texte_retenu: etat, valide: true }),
-        });
-        state.banqueDirty = true;
-      } catch (e) {
-        // La banque est un confort : son échec ne doit pas faire échouer la
-        // confirmation, qui elle vient d'être enregistrée.
-        console.warn('banque de rédactions :', e && e.message);
-      }
-    }
-    state.components = state.components.map(c => String(c.id) === String(comp.id) ? Object.assign({}, c, body) : c);
-    state.saveStatus = 'saved';
-  } catch (e) {
-    state.saveStatus = 'error';
-    state.revisionFlashError = e.message || "Échec de l'enregistrement.";
-  }
-  rvGoTo(state.reviewIdx + 1);
-}
 
 async function doPublish() {
   if (state.publishing) return;
@@ -1142,18 +1523,19 @@ function railHtml() {
   const items = [
     { key: 'dossiers', label: 'Dossiers', icon: 'folder', disabled: false },
     { key: 'clients', label: 'Clients', icon: 'users', disabled: true },
-    { key: 'carnet', label: "Carnet d'entretien", icon: 'calendar-clock', disabled: true },
+    { key: 'carnet', label: "Carnet d'entretien", icon: 'calendar-clock', disabled: !state.dossierId, action: 'go-carnet' },
     { key: 'modeles', label: 'Modèles', icon: 'file-stack', disabled: true },
   ];
-  const dossiersActive = ['dossiers', 'revision', 'publier', 'reviewIA'].includes(state.screen);
+  const dossiersActive = ['dossiers', 'revision', 'publier', 'redaction'].includes(state.screen);
   const initials = initialsOf(state.user && state.user.name);
   return `
   <div class="rail">
     <div class="rail-brand"><img src="${state.companyLogoUrl || '../assets/logo-mark.png'}" alt=""><span>${escapeHtml((state.user && state.user.company && state.user.company.name) || 'Condo Stratégis')}</span></div>
     <div class="rail-section-label">Console bureau</div>
     ${items.map(n => {
-      const active = n.key === 'dossiers' && dossiersActive;
-      return `<button class="rail-nav-item ${active ? 'active' : ''}" ${n.disabled ? 'disabled title="Bientôt disponible"' : 'data-action="go-dossiers"'}><i data-lucide="${n.icon}"></i><span class="label">${n.label}</span></button>`;
+      const active = (n.key === 'dossiers' && dossiersActive) || (n.key === 'carnet' && state.screen === 'carnet');
+      const titre = n.key === 'carnet' ? 'Ouvrez un dossier pour consulter son carnet' : 'Bientôt disponible';
+      return `<button class="rail-nav-item ${active ? 'active' : ''}" ${n.disabled ? `disabled title="${titre}"` : `data-action="${n.action || 'go-dossiers'}"`}><i data-lucide="${n.icon}"></i><span class="label">${n.label}</span></button>`;
     }).join('')}
     <div class="rail-footer">
       <div class="rail-user-row">
@@ -1173,7 +1555,8 @@ function renderShell() {
   if (state.screen === 'dossiers') main = renderDossiers();
   else if (state.screen === 'revision') main = renderRevision();
   else if (state.screen === 'publier') main = renderPublier();
-  else if (state.screen === 'reviewIA') main = renderReviewIA();
+  else if (state.screen === 'redaction') main = renderRedaction();
+  else if (state.screen === 'carnet') main = renderCarnet();
   return `<div class="shell">${railHtml()}<div class="main">${main}</div></div>`;
 }
 
@@ -1547,103 +1930,6 @@ function batimentPanelHtml(d) {
   </div>`;
 }
 
-function renderRevision() {
-  if (state.revisionLoading) return `<div class="rev-shell">${spinnerBlock('Chargement du dossier…')}</div>`;
-  if (state.revisionError) return `<div class="rev-shell"><div class="page-pad">${errorBanner(state.revisionError, 'retry-revision')}</div></div>`;
-  const d = state.dossier;
-  if (!d) return `<div class="rev-shell"><div class="page-pad"><div class="empty-state">Dossier introuvable.</div></div></div>`;
-  const enriched = enrichDossier(d);
-  const groups = groupedComponents();
-  const cCount = confirmedCount();
-  const total = state.components.length;
-  const allConf = allConfirmed();
-  const remaining = total - cCount;
-  const proj = state.projection;
-  const excluded = (proj && proj.excludedComponents) || [];
-  const params = (proj && proj.params) || {};
-  const docCount = state.components.filter(c => c.photos > 0).length;
-
-  return `
-  <div class="rev-shell">
-    <div class="rev-header">
-      <button class="back-link" data-action="go-dossiers"><i data-lucide="chevron-left"></i>Tous les dossiers</button>
-      <div class="rev-top">
-        <div>
-          <div class="rev-badges">
-            <span class="rev-status-pill" style="background:${enriched._statusBg};color:${enriched._statusColor}">${enriched._statusLabel}</span>
-            <span class="rev-no">${escapeHtml(d.dossier_no || '')}</span>
-          </div>
-          <h1 class="rev-title">${escapeHtml(d.name || '—')}</h1>
-          <div class="rev-sub">${escapeHtml(d.address || '')}${d.city ? ', ' + escapeHtml(d.city) : ''}${d.units ? ' · ' + d.units + ' unités' : ''}${d.built_year ? ' · construit ' + d.built_year : ''}</div>
-        </div>
-        <div class="rev-actions">
-          ${saveIndicatorHtml()}
-          <button class="btn-cta-pub" data-action="go-publier"><i data-lucide="send"></i>Publier au client</button>
-        </div>
-      </div>
-    </div>
-    <div class="rev-body cscr">
-      ${state.revisionFlashError ? errorBanner(state.revisionFlashError) : ''}
-      <div class="cards-grid">
-        ${fundCardHtml(d, proj, params, excluded)}
-        ${reportsCardHtml(allConf, remaining)}
-      </div>
-
-      ${scenarioCardsHtml(proj, state.selectedScenarioCode || (proj && proj.recommendedCode) || (proj && proj.scenarios && proj.scenarios[0] && proj.scenarios[0].code))}
-      ${executiveSummaryHtml(proj, state.selectedScenarioCode || (proj && proj.recommendedCode) || (proj && proj.scenarios && proj.scenarios[0] && proj.scenarios[0].code))}
-
-      <button class="reviewia-cta" data-action="go-reviewia">
-        <div class="reviewia-cta-icon"><i data-lucide="sparkles"></i></div>
-        <div style="flex:1">
-          <div class="reviewia-cta-title">Réviser le texte du rapport rédigé par l'IA</div>
-          <div class="reviewia-cta-sub">Une composante à la fois : lisez, corrigez, confirmez. ${cCount}/${total} confirmées.</div>
-        </div>
-        <div class="reviewia-cta-right">
-          <div class="reviewia-cta-track"><div class="reviewia-cta-fill" style="width:${total ? Math.round(cCount / total * 100) : 0}%"></div></div>
-          <i data-lucide="arrow-right"></i>
-        </div>
-      </button>
-
-      ${documentsPanelHtml()}
-
-      ${batimentPanelHtml(d)}
-
-      <div class="comp-section-head">
-        <span class="lbl">Composantes · ${docCount}/${total} documentées</span>
-        <div class="rule"></div>
-        <span class="hint">Édition directe des cellules</span>
-      </div>
-
-      <div class="comp-table">
-        <div class="comp-grid comp-thead">
-          <div class="comp-th" style="text-align:center"><i data-lucide="check" style="width:12px;height:12px"></i></div>
-          <div class="comp-th">Composante · code Uniformat</div>
-          <div class="comp-th">Cote</div>
-          <div class="comp-th" style="text-align:center">R</div>
-          <div class="comp-th" style="text-align:right">Année constr./rép.</div>
-          <div class="comp-th" style="text-align:right">Vie utile</div>
-          <div class="comp-th" style="text-align:right">Année anticipée</div>
-          <div class="comp-th" style="text-align:right">Coût remplac.</div>
-          <div class="comp-th" style="text-align:center">Photos</div>
-          <div class="comp-th"></div>
-        </div>
-        ${groups.length === 0 ? `<div class="empty-state">Aucune composante pour ce dossier.</div>` : groups.map(g => `
-          <div>
-            <div class="comp-group-head"><i data-lucide="${g.icon}"></i><span>${escapeHtml(g.label)}</span><span class="cnt">${g.rows.length}</span></div>
-            ${g.rows.map(c => compRowHtml(c, excluded)).join('')}
-          </div>`).join('')}
-      </div>
-      <div class="comp-legend">
-        <span class="legend-scale">Cote : ${RATINGS.map(r => `<span class="legend-rt"><b style="background:${r.color}">${r.v}</b>${escapeHtml(r.label)}</span>`).join('')}<span class="legend-rt"><b style="background:${RATING_NA.color}">na</b>${escapeHtml(RATING_NA.label)}</span></span>
-        <span><span class="legend-r">R</span>Marqueur R</span>
-        <span><span class="legend-dot"></span>Coût ou durée à compléter (souvent manquant du terrain)</span>
-        <span><i data-lucide="camera-off" style="width:13px;height:13px"></i>Aucune photo</span>
-        <span><i data-lucide="chevron-down" style="width:13px;height:13px"></i>Observations, facettes et attributs</span>
-      </div>
-    </div>
-  </div>`;
-}
-
 function renderPublier() {
   const d = state.dossier;
   if (!d) return `<div class="rev-shell"><div class="page-pad"><div class="empty-state">Dossier introuvable.</div></div></div>`;
@@ -1698,11 +1984,7 @@ function renderPublier() {
   }
   return `
   <div class="rev-shell">
-    <div class="rev-header">
-      <button class="back-link" data-action="go-revision"><i data-lucide="chevron-left"></i>Retour à la révision</button>
-      <h1 class="rev-title">Publier au client</h1>
-      <div class="rev-sub">${escapeHtml(d.name || '')} · ${escapeHtml(d.dossier_no || '')}</div>
-    </div>
+    ${dossierHeaderHtml('publication', { titre: 'Publier au client', actions: ' ' })}
     <div class="pub-body cscr">
       <div class="pub-container">${body}</div>
     </div>
@@ -1780,101 +2062,574 @@ function redactionBodyHtml() {
     ${sections.map(redactionSectionHtml).join('')}`;
 }
 
-function renderReviewIA() {
-  const list = orderedComponents();
-  const total = list.length;
-  const idx = state.reviewIdx;
-  const done = idx >= total;
-  const pos = Math.min(idx + 1, total);
-  const progressW = total ? Math.round(idx / total * 100) : 0;
+/* ---------- En-tête de dossier et parcours en étapes ---------- */
 
-  let inner;
-  if (done) {
-    inner = `
-    <div class="rvia-done">
-      <div class="rvia-done-inner">
-        <div class="rvia-done-icon"><i data-lucide="check-circle-2" style="width:32px;height:32px"></i></div>
-        <h2>Texte révisé</h2>
-        <p>Les ${confirmedCount()} sections confirmées sont intégrées au rapport Word. Vous pouvez maintenant le générer et publier.</p>
-        <button class="btn-primary" data-action="go-revision">Retour à la révision</button>
-      </div>
-    </div>`;
-  } else {
-    const c = list[idx];
-    const info = catInfo(c.cat);
-    const conf = c.confirmed === 1;
-    const last = idx >= total - 1;
-    const r = state.redaction;
-    const titre = (r && r.titre) || (c.name + (c.uniformat_code ? ` (${c.uniformat_code})` : ''));
-    const costLife = (c.replacement_cost ? fmt(c.replacement_cost) + ' $' : 'à compléter') + ' · ' + (c.useful_life_years ? c.useful_life_years + ' ans' : '—');
-    const rep = replacementYear(c);
-    const photosLoading = state.reviewPhotosLoading;
-    const photos = state.reviewPhotos;
-    const source = r && r.source ? r.source : null;
+function etapesDossier() {
+  const d = state.dossier || {};
+  const comps = state.components;
+  const docs = comps.filter(c => c.done).length;
+  const red = compteRedaction();
+  const sugg = (state.taches || []).filter(t => t.statut === 'suggeree').length;
+  const conf = (state.taches || []).filter(t => t.statut === 'confirmee').length;
+  const terrainOk = comps.length > 0 && docs === comps.length;
+  const redOk = red.total > 0 && red.valides === red.total;
+  const carnetOk = state.tachesLoaded && conf > 0 && sugg === 0;
+  return [
+    { key: 'terrain', n: 1, label: 'Visite terrain', sub: `${docs}/${comps.length} composantes`, ok: terrainOk, action: 'go-revision' },
+    { key: 'redaction', n: 2, label: "Rédaction de l'étude", sub: `${red.valides}/${red.total} textes validés`, ok: redOk, action: 'go-redaction' },
+    { key: 'carnet', n: 3, label: "Carnet d'entretien", sub: !state.tachesLoaded ? 'Tâches récurrentes' : sugg ? `${sugg} tâche${sugg > 1 ? 's' : ''} à confirmer` : `${conf} tâche${conf > 1 ? 's' : ''}`, ok: carnetOk, action: 'go-carnet' },
+    { key: 'fonds', n: 4, label: 'Fonds de prévoyance', sub: state.projection && state.projection.recommendedCode ? `Scénario ${state.projection.recommendedCode} recommandé` : 'Scénarios', ok: false, action: 'go-fonds' },
+    { key: 'publication', n: 5, label: 'Publication', sub: d.published_at ? 'Publié' : 'Rapports + plateforme', ok: !!d.published_at, action: 'go-publier' },
+  ];
+}
 
-    inner = `
-    <div class="rvia-card-outer">
-      <div class="rvia-card">
-        <div class="rvia-card-head">
-          <div>
-            <div class="rvia-card-eyebrow"><i data-lucide="${info.icon}"></i><span>${escapeHtml(info.label)}</span><span>#${escapeHtml(String(c.id))}</span></div>
-            <h2 class="rvia-card-title">${escapeHtml(titre)}</h2>
-          </div>
-          <div class="rvia-head-right">
-            ${source ? (() => {
-              const libelles = { 'ia': ['sparkles', 'Rédigé par l’IA'], 'ia+banque': ['library', 'IA + banque de la firme'], 'ia+documents': ['folder-open', 'IA + documents du CA'], 'valide': ['check-circle-2', 'Validé par l’ingénieur'], 'gabarit': ['file-text', 'Gabarit'] };
-              const [ic, lib] = libelles[source] || libelles.gabarit;
-              return `<span class="src-badge ${source === 'gabarit' ? '' : 'ia'}"><i data-lucide="${ic}" style="width:12px;height:12px"></i>${lib}</span>`;
-            })() : ''}
-            ${r && Array.isArray(r.documents_utilises) && r.documents_utilises.length ? `<span class="src-badge" title="${escapeHtml(r.documents_utilises.map(f => f.texte + ' — ' + f.source).join('\n'))}"><i data-lucide="folder-open" style="width:12px;height:12px"></i>${r.documents_utilises.length} fait${r.documents_utilises.length > 1 ? 's' : ''} des documents</span>` : ''}
-            ${r && r.exemples_utilises ? `<span class="src-badge" title="Textes déjà validés par votre firme, utilisés comme exemples de style — jamais comme source de faits."><i data-lucide="library" style="width:12px;height:12px"></i>${r.exemples_utilises} exemple${r.exemples_utilises > 1 ? 's' : ''}</span>` : ''}
-            <span class="rvia-status-badge" style="background:${conf ? 'var(--green-wash)' : 'var(--orange-wash)'};color:${conf ? 'var(--green)' : 'var(--accent-press)'}"><i data-lucide="${conf ? 'check' : 'pencil'}" style="width:13px;height:13px"></i>${conf ? 'Confirmée' : 'À réviser'}</span>
-          </div>
-        </div>
-        <div class="rvia-body">
-          <div class="rvia-photos-col cscr">
-            <div class="rvia-photos-eyebrow">Photos (${photosLoading ? '…' : photos.length})</div>
-            ${photosLoading ? spinnerBlock('Chargement des photos…') : (photos.length > 0 ? `
-            <div class="rvia-photos-grid">
-              ${photos.map(p => `<div class="rvia-photo"><img src="${p.url}" alt=""><div class="rvia-photo-tag">${escapeHtml(p.tag)}</div></div>`).join('')}
-            </div>` : `
-            <div class="rvia-no-photos"><i data-lucide="camera-off" style="width:22px;height:22px"></i><div>Aucune photo au dossier</div></div>`)}
-            ${r ? coteRapportBlockHtml(r) : ''}
-            <div class="rvia-meta">
-              <div class="rvia-meta-row"><span class="k">Cote de terrain <i>1-4</i></span><span class="v">${ratingPillHtml(c)}</span></div>
-              <div class="rvia-meta-row"><span class="k">Marqueur R</span><span class="v">${c.r_flag ? '<span class="r-pill">R</span>' : '—'}</span></div>
-              <div class="rvia-meta-row"><span class="k">Travaux majeurs reportés</span><span class="v">${c.travaux_reportes ? 'Oui' : 'Non'}</span></div>
-              <div class="rvia-meta-row"><span class="k">Délai suggéré</span><span class="v">${escapeHtml(c.delai_suggere || '—')}</span></div>
-              <div class="rvia-meta-row"><span class="k">Coût / vie utile</span><span class="v">${escapeHtml(costLife)}</span></div>
-              <div class="rvia-meta-row"><span class="k">Année anticipée</span><span class="v">${rep ? rep.year : '—'}</span></div>
-            </div>
-            ${c.observation ? `<div class="rvia-terrain-note"><div class="k">Observation du terrain</div><div class="v">${escapeHtml(c.observation)}</div></div>` : ''}
-            ${r && Array.isArray(r.documents_utilises) && r.documents_utilises.length ? `<div class="rvia-terrain-note"><div class="k">Documents du CA</div>${r.documents_utilises.map(f => `<div class="v" style="margin-top:6px">${escapeHtml(f.texte)}<div style="font-size:11px;color:var(--ink-400);margin-top:2px">${escapeHtml(f.source)}</div></div>`).join('')}</div>` : ''}
-          </div>
-          <div class="rvia-sections-col cscr">
-            ${redactionBodyHtml()}
-          </div>
-        </div>
-        <div class="rvia-card-footer">
-          <button class="btn-skip" data-action="rv-skip">Passer<i data-lucide="corner-down-right"></i></button>
-          <button class="btn-confirm" data-action="rv-confirm"><i data-lucide="check"></i>${last ? 'Confirmer & terminer' : 'Confirmer & suivante'}</button>
-        </div>
-      </div>
-    </div>`;
-  }
+function etapeCourante(etapes) {
+  const e = etapes.find(x => !x.ok && x.key !== 'fonds');
+  return e ? e.key : 'publication';
+}
 
+function stepperHtml(actif) {
+  const etapes = etapesDossier();
+  const courante = etapeCourante(etapes);
+  return `<ol class="steps" aria-label="Étapes du dossier">${etapes.map(e => {
+    const cls = e.key === actif ? 'actif' : e.ok ? 'ok' : e.key === courante ? 'courante' : '';
+    const etiquette = e.ok ? 'FAIT' : e.key === courante ? 'EN COURS' : '';
+    return `<li><button class="step ${cls}" data-action="${e.action}" ${e.key === actif ? 'aria-current="step"' : ''}>
+      <span class="step-n">${e.n}${etiquette ? ' · ' + etiquette : ''}</span>
+      <span class="step-l">${escapeHtml(e.label)}</span>
+      <span class="step-s">${escapeHtml(e.sub)}</span>
+    </button></li>`;
+  }).join('')}</ol>`;
+}
+
+function dossierHeaderHtml(actif, opts) {
+  opts = opts || {};
+  const d = state.dossier;
+  const enriched = enrichDossier(d);
+  const allConf = allConfirmed();
   return `
-  <div class="rvia-shell">
-    <div class="rvia-topbar">
-      <button class="rvia-close" data-action="go-revision"><i data-lucide="x"></i>Fermer</button>
-      <div class="rvia-tag"><i data-lucide="sparkles" style="width:14px;height:14px;color:var(--orange)"></i><span>Révision du texte IA</span></div>
-      <div class="rvia-progress"><div class="rvia-progress-track"><div class="rvia-progress-fill" style="width:${progressW}%"></div></div><span>${pos} / ${total}</span></div>
-      <div class="rvia-nav">
-        <button class="icon-btn" data-action="rv-prev" ${idx <= 0 ? 'disabled' : ''}><i data-lucide="chevron-left"></i></button>
-        <button class="icon-btn" data-action="rv-skip" ${done ? 'disabled' : ''}><i data-lucide="chevron-right"></i></button>
+    <div class="rev-header with-steps">
+      <button class="back-link" data-action="go-dossiers"><i data-lucide="chevron-left"></i>Tous les dossiers</button>
+      <div class="rev-top">
+        <div>
+          <div class="rev-badges">
+            <span class="rev-status-pill" style="background:${enriched._statusBg};color:${enriched._statusColor}">${enriched._statusLabel}</span>
+            <span class="rev-no">${escapeHtml(d.dossier_no || '')}</span>
+          </div>
+          <h1 class="rev-title">${escapeHtml(opts.titre || d.name || '—')}</h1>
+          <div class="rev-sub">${opts.titre ? escapeHtml(d.name || '') + ' · ' : ''}${escapeHtml(d.address || '')}${d.city ? ', ' + escapeHtml(d.city) : ''}${d.units ? ' · ' + d.units + ' unités' : ''}${d.built_year ? ' · construit ' + d.built_year : ''}</div>
+        </div>
+        <div class="rev-actions">
+          ${saveIndicatorHtml()}
+          ${opts.actions || `<button class="btn-cta-pub ${allConf ? '' : 'muted'}" data-action="go-publier"><i data-lucide="${allConf ? 'send' : 'lock'}"></i>Publier au client</button>`}
+        </div>
+      </div>
+      ${stepperHtml(actif)}
+    </div>`;
+}
+
+/* ---------- Écran du dossier : aperçu (B1) et fonds ---------- */
+
+function bloquantsHtml() {
+  const v = state.verifs;
+  if (!v) return `<div class="card-block"><div class="cb-head"><h2 class="cb-lbl">Bloquants</h2></div>${spinnerBlock('Vérification du dossier…')}</div>`;
+  const bloq = v.filter(x => x.gravite === 'bloquant' || x.type === 'incoherence');
+  if (!bloq.length) return `<div class="card-block ok-block"><i data-lucide="check-circle-2"></i><span><b>Aucun bloquant.</b> Toutes les composantes ont leurs données et aucune incohérence n'a été relevée.</span></div>`;
+  const montrer = state.bloquantsTous ? bloq : bloq.slice(0, 4);
+  const ligne = (x) => {
+    let action = '';
+    if (x.type === 'donnee_manquante') {
+      const unite = x.champ === 'replacement_cost' ? '$' : 'ans';
+      action = `<label class="bq-input"><span class="sr">${x.champ === 'replacement_cost' ? 'Coût de remplacement' : 'Durée de vie utile'}</span><input data-role="bloquant-input" data-id="${escapeHtml(x.component_id)}" data-field="${x.champ}" inputmode="numeric" placeholder="${x.champ === 'replacement_cost' ? 'Coût' : 'Durée'}"><span>${unite}</span></label>`;
+    } else if (x.component_id) {
+      action = `<button class="bq-btn" data-action="go-redaction" data-id="${escapeHtml(x.component_id)}">Ouvrir le texte</button>`;
+    }
+    return `<div class="bq-row">
+      <span class="bq-code">${escapeHtml(x.uniformat_code || '')}</span>
+      <span class="bq-name">${escapeHtml(x.name || '')}</span>
+      <span class="bq-msg">${escapeHtml(x.message)}</span>
+      ${action}
+    </div>`;
+  };
+  return `<div class="card-block">
+    <div class="cb-head"><h2 class="cb-lbl">Bloquants · à régler avant de valider</h2><span class="cb-sub">${bloq.length} point${bloq.length > 1 ? 's' : ''}</span></div>
+    ${montrer.map(ligne).join('')}
+    ${bloq.length > 4 ? `<div class="cb-foot"><button class="link-plain" data-action="toggle-bloquants">${state.bloquantsTous ? 'Réduire' : `Voir les ${bloq.length - 4} autres`}</button></div>` : ''}
+  </div>`;
+}
+
+function apercuHtml() {
+  const d = state.dossier;
+  const red = compteRedaction();
+  const reste = red.total - red.valides;
+  const pct = red.total ? Math.round(red.valides / red.total * 100) : 0;
+  const proj = state.projection;
+  const allConf = allConfirmed();
+  return `
+    <div class="ov-grid">
+      <section class="ov-main">
+        <div class="hero-card">
+          <div class="hero-mid">
+            <div class="hero-eyebrow">Étape 2 · Rédaction de l'étude</div>
+            <div class="hero-title">${reste ? `${reste} texte${reste > 1 ? 's' : ''} à finaliser` : 'Tous les textes sont validés'}</div>
+            <div class="hero-sub">${reste ? `${red.aValider} rédigé${red.aValider > 1 ? 's' : ''} attend${red.aValider > 1 ? 'ent' : ''} votre relecture · ${red.manquants} bloqué${red.manquants > 1 ? 's' : ''} par une donnée manquante ou une visite incomplète.` : 'Vous pouvez passer au carnet d\'entretien puis à la publication.'}</div>
+            <div class="hero-track" aria-hidden="true"><div style="width:${pct}%"></div></div>
+          </div>
+          <button class="hero-cta" data-action="${reste ? 'go-redaction' : 'go-carnet'}">${reste ? 'Reprendre la rédaction' : "Ouvrir le carnet d'entretien"}<i data-lucide="arrow-right"></i></button>
+        </div>
+        ${bloquantsHtml()}
+        ${documentsPanelHtml()}
+        ${batimentPanelHtml(d)}
+      </section>
+      <aside class="ov-side">
+        <div class="card-block pad">
+          <div class="cb-lbl">Fonds requis · ${proj && proj.params ? proj.params.projectionYears : 30} ans</div>
+          <div class="fund-big">${proj ? formatMoneyCompact(proj.totalAvecPortionFuture) : '—'}</div>
+          <div class="cb-sub">${red.manquants ? `Provisoire : ${(proj && proj.excludedComponents ? proj.excludedComponents.length : 0)} composante(s) exclue(s) faute de coût ou de durée de vie.` : 'Toutes les composantes sont incluses au calcul.'}</div>
+          <button class="link-plain strong" data-action="go-fonds">Voir les scénarios →</button>
+        </div>
+        <div class="card-block pad">
+          <div class="cb-lbl">Rapports</div>
+          <button class="rep-row" data-action="download-docx">
+            <span class="rep-ic"><i data-lucide="file-text"></i></span>
+            <span class="rep-mid"><b>Étude de fonds (.docx)</b><span>${allConf ? 'Version finale' : `Brouillon · ${reste} texte${reste > 1 ? 's' : ''} non validé${reste > 1 ? 's' : ''}`}</span></span>
+            <i data-lucide="download"></i>
+          </button>
+          <button class="rep-row" data-action="download-xlsx">
+            <span class="rep-ic"><i data-lucide="table-2"></i></span>
+            <span class="rep-mid"><b>Durées de vie + carnet (.xlsx)</b><span>${(state.taches || []).filter(t => t.statut === 'confirmee').length} tâche(s) au carnet</span></span>
+            <i data-lucide="download"></i>
+          </button>
+        </div>
+      </aside>
+    </div>`;
+}
+
+function fondsHtml() {
+  const d = state.dossier;
+  const proj = state.projection;
+  const excluded = (proj && proj.excludedComponents) || [];
+  const params = (proj && proj.params) || {};
+  const groups = groupedComponents();
+  const total = state.components.length;
+  const docCount = state.components.filter(c => c.photos > 0).length;
+  const code = state.selectedScenarioCode || (proj && proj.recommendedCode) || (proj && proj.scenarios && proj.scenarios[0] && proj.scenarios[0].code);
+  return `
+      <div class="cards-grid single">${fundCardHtml(d, proj, params, excluded)}</div>
+      ${scenarioCardsHtml(proj, code)}
+      ${executiveSummaryHtml(proj, code)}
+      <div class="comp-section-head">
+        <span class="lbl">Données des composantes · ${docCount}/${total} avec photos</span>
+        <div class="rule"></div>
+        <span class="hint">Édition directe des cellules</span>
+      </div>
+      <div class="comp-table">
+        <div class="comp-grid comp-thead">
+          <div class="comp-th" style="text-align:center"><i data-lucide="check" style="width:12px;height:12px"></i></div>
+          <div class="comp-th">Composante · code Uniformat</div>
+          <div class="comp-th">Cote</div>
+          <div class="comp-th" style="text-align:center">R</div>
+          <div class="comp-th" style="text-align:right">Année constr./rép.</div>
+          <div class="comp-th" style="text-align:right">Vie utile</div>
+          <div class="comp-th" style="text-align:right">Année anticipée</div>
+          <div class="comp-th" style="text-align:right">Coût remplac.</div>
+          <div class="comp-th" style="text-align:center">Photos</div>
+          <div class="comp-th"></div>
+        </div>
+        ${groups.length === 0 ? `<div class="empty-state">Aucune composante pour ce dossier.</div>` : groups.map(g => `
+          <div>
+            <div class="comp-group-head"><i data-lucide="${g.icon}"></i><span>${escapeHtml(g.label)}</span><span class="cnt">${g.rows.length}</span></div>
+            ${g.rows.map(c => compRowHtml(c, excluded)).join('')}
+          </div>`).join('')}
+      </div>
+      <div class="comp-legend">
+        <span class="legend-scale">Cote : ${RATINGS.map(r => `<span class="legend-rt"><b style="background:${r.color}">${r.v}</b>${escapeHtml(r.label)}</span>`).join('')}<span class="legend-rt"><b style="background:${RATING_NA.color}">na</b>${escapeHtml(RATING_NA.label)}</span></span>
+        <span><span class="legend-r">R</span>Marqueur R</span>
+        <span><span class="legend-dot"></span>Coût ou durée à compléter</span>
+        <span><i data-lucide="chevron-down" style="width:13px;height:13px"></i>Observations, facettes et attributs</span>
+      </div>`;
+}
+
+function renderRevision() {
+  if (state.revisionLoading) return `<div class="rev-shell">${spinnerBlock('Chargement du dossier…')}</div>`;
+  if (state.revisionError) return `<div class="rev-shell"><div class="page-pad">${errorBanner(state.revisionError, 'retry-revision')}</div></div>`;
+  const d = state.dossier;
+  if (!d) return `<div class="rev-shell"><div class="page-pad"><div class="empty-state">Dossier introuvable.</div></div></div>`;
+  const fonds = state.dossierTab === 'fonds';
+  return `
+  <div class="rev-shell">
+    ${dossierHeaderHtml(fonds ? 'fonds' : null, fonds ? { titre: 'Fonds de prévoyance' } : {})}
+    <div class="rev-body cscr ${fonds ? '' : 'tinted'}">
+      ${state.revisionFlashError ? errorBanner(state.revisionFlashError) : ''}
+      ${fonds ? fondsHtml() : apercuHtml()}
+    </div>
+  </div>`;
+}
+
+/* ---------- Rédaction : par composante (B2) et document complet (B3) ---------- */
+
+function redTopbarHtml() {
+  const red = compteRedaction();
+  const pct = red.total ? Math.round(red.valides / red.total * 100) : 0;
+  const doc = state.redMode === 'document';
+  return `<div class="red-top">
+    <button class="back-link inline" data-action="go-revision"><i data-lucide="chevron-left"></i>${escapeHtml(state.dossier ? state.dossier.name : 'Dossier')}</button>
+    <span class="red-sep"></span>
+    <h1 class="red-title">Rédaction de l'étude</h1>
+    <div class="red-prog"><div class="red-track" aria-hidden="true"><div style="width:${pct}%"></div></div><span>${red.valides} / ${red.total} validés</span></div>
+    ${saveIndicatorHtml()}
+    <div class="seg-toggle" role="tablist" aria-label="Mode d'affichage">
+      <button role="tab" aria-selected="${!doc}" class="${!doc ? 'on' : ''}" data-action="red-mode" data-mode="composante">Par composante</button>
+      <button role="tab" aria-selected="${doc}" class="${doc ? 'on' : ''}" data-action="red-mode" data-mode="document">Document complet</button>
+    </div>
+    <button class="btn-outline-sm ${allConfirmed() ? 'solid' : ''}" data-action="download-docx"><i data-lucide="download"></i>${allConfirmed() ? "Générer l'étude" : 'Brouillon .docx'}</button>
+  </div>`;
+}
+
+function sommaireHtml() {
+  const list = orderedComponents();
+  const q = (state.redSearch || '').trim().toLowerCase();
+  const filtre = state.redFiltre || 'afaire';
+  const cur = currentRedComp();
+  const groupes = [];
+  CAT_ORDER.concat(['__autres']).forEach(k => {
+    const rows = list.filter(c => (k === '__autres' ? !CATS[c.cat] : c.cat === k));
+    if (!rows.length) return;
+    const vis = rows.filter(c => (filtre === 'tout' || c.confirmed !== 1) && (!q || String(c.name || '').toLowerCase().includes(q) || String(c.uniformat_code || '').toLowerCase().includes(q)));
+    if (!vis.length) return;
+    groupes.push({ k, label: k === '__autres' ? CAT_AUTRES.short : CATS[k].short, valides: rows.filter(c => c.confirmed === 1).length, total: rows.length, vis });
+  });
+  const red = compteRedaction();
+  const item = (c) => {
+    const e = etatRedaction(c);
+    const ic = e === 'valide' ? '<span class="sm-ok" aria-label="Validé"><i data-lucide="check"></i></span>'
+      : e === 'manquant' ? '<span class="sm-warn" aria-label="Donnée manquante"><i data-lucide="alert-triangle"></i></span>'
+      : '<span class="sm-dot" aria-label="À valider"></span>';
+    const on = cur && String(cur.id) === String(c.id) && state.redMode !== 'document';
+    return `<button class="sm-item ${on ? 'on' : ''}" data-action="red-select" data-id="${escapeHtml(c.id)}">${ic}<span class="sm-name">${escapeHtml(c.name || '—')}</span><span class="sm-code">${escapeHtml(c.uniformat_code || '')}</span></button>`;
+  };
+  return `<nav class="sommaire cscr" aria-label="Sommaire de l'étude">
+    <div class="sm-tools">
+      <label class="sm-search"><i data-lucide="search"></i><span class="sr">Rechercher</span><input id="redSearch" data-role="red-search" placeholder="Rechercher une composante" value="${escapeHtml(state.redSearch || '')}"></label>
+      <div class="sm-filters">
+        <button class="${filtre === 'tout' ? 'on' : ''}" data-action="red-filtre" data-f="tout" aria-pressed="${filtre === 'tout'}">Tout · ${red.total}</button>
+        <button class="${filtre === 'afaire' ? 'on' : ''}" data-action="red-filtre" data-f="afaire" aria-pressed="${filtre === 'afaire'}">À faire · ${red.total - red.valides}</button>
       </div>
     </div>
-    ${inner}
+    ${groupes.map(g => `<div class="sm-group"><div class="sm-ghead"><span>${escapeHtml(g.label)}</span><span>${g.valides}/${g.total}</span></div>${g.vis.map(item).join('')}</div>`).join('') || `<div class="sm-empty">${filtre === 'afaire' ? 'Tous les textes sont validés.' : 'Aucune composante.'}</div>`}
+    <div class="sm-legend"><span><span class="sm-dot"></span>À valider</span><span><span class="sm-warn"><i data-lucide="alert-triangle"></i></span>Donnée manquante</span></div>
+  </nav>`;
+}
+
+const SOURCE_LIBELLES = {
+  'ia': 'IA', 'ia+banque': 'IA + banque', 'ia+documents': 'IA + documents du CA',
+  'valide': 'Validé', 'gabarit': 'Gabarit', 'reutilise': 'Texte précédent',
+};
+
+function sectionRapportHtml(c, r, sec, i) {
+  const cle = sec.cle;
+  const inactive = sec.actif === false;
+  if (inactive && !state.attentionOpen) {
+    return `<section class="rd-sec inactive"><button class="btn-dashed" data-action="toggle-attention"><i data-lucide="plus"></i>Ajouter une attention spéciale</button></section>`;
+  }
+  const statut = sectionStatut(c, cle);
+  const modif = sectionModifiee(c, sec);
+  let badge = '';
+  if (cle === 'etat') badge = `<span class="rd-badge wash">${escapeHtml(SOURCE_LIBELLES[r.source] || 'Gabarit')}${modif ? ' · modifié' : ''}</span>`;
+  else if (cle === 'duree_vie') badge = '<span class="rd-badge">Calculé des données</span>';
+  else if (cle === 'entretien') {
+    const n = (state.taches || []).filter(t => t.statut === 'confirmee' && String(t.component_id) === String(c.id)).length;
+    badge = `<span class="rd-badge">${n ? `Lié au carnet · ${n} tâche${n > 1 ? 's' : ''}` : 'Texte type'}</span>`;
+  } else if (modif) badge = '<span class="rd-badge wash">Modifié</span>';
+  const actions = [];
+  if (modif) actions.push(`<button class="rd-act" data-action="sec-restaurer" data-cle="${cle}"><i data-lucide="history"></i>Version IA</button>`);
+  if (cle === 'etat') actions.push(`<button class="rd-act" data-action="regen-redaction"><i data-lucide="refresh-cw"></i>Régénérer</button>`);
+  if (cle === 'entretien') actions.push(`<button class="rd-act strong" data-action="go-carnet">Modifier dans le carnet</button>`);
+  const valider = statut === 'valide'
+    ? '<span class="rd-ok"><i data-lucide="check"></i>Validé</span>'
+    : `<button class="rd-valider" data-action="sec-valider" data-cle="${cle}"><i data-lucide="check"></i>Valider</button>`;
+  const donnees = cle === 'duree_vie' ? `
+    <div class="rd-data">
+      <label><span>Installé ou refait</span><input data-role="red-donnee" data-field="install_year" value="${escapeHtml(c.install_year != null ? c.install_year : '')}" inputmode="numeric" placeholder="AAAA"></label>
+      <label><span>Durée de vie (ans)</span><input data-role="red-donnee" data-field="useful_life_years" value="${escapeHtml(c.useful_life_years != null ? c.useful_life_years : '')}" inputmode="numeric" placeholder="—" class="${c.useful_life_years == null ? 'missing' : ''}"></label>
+      <label><span>Coût de remplacement ($)</span><input data-role="red-donnee" data-field="replacement_cost" value="${escapeHtml(c.replacement_cost != null ? fmt(c.replacement_cost) : '')}" inputmode="numeric" placeholder="—" class="${c.replacement_cost == null ? 'missing' : ''}"></label>
+    </div>
+    <p class="rd-hint">Corrigez une valeur : le texte et la projection du fonds se mettent à jour, sans nouvel appel à l'IA.</p>` : '';
+  const retouche = cle === 'etat' ? `<div class="rd-chips">${[['concis', 'Plus concis'], ['rapport', 'Ton du rapport'], ['corriger', 'Corriger le français']].map(([m, l]) => `<button data-action="sec-retoucher" data-cle="etat" data-mode="${m}" ${state.retoucheBusy ? 'disabled' : ''}>${state.retoucheBusy === 'etat|' + m ? '<i data-lucide="loader-2" class="spin"></i>' : ''}${l}</button>`).join('')}</div>` : '';
+  return `<section class="rd-sec">
+    <div class="rd-head">
+      <h3>${escapeHtml(SECTION_LIBELLES[cle] || sec.titre || '')}</h3>
+      ${badge}
+      <span class="rd-flex"></span>
+      ${actions.join('')}
+      ${valider}
+    </div>
+    ${donnees}
+    <p class="rd-text ${modif ? 'modif' : ''}" id="secText_${i}" contenteditable="true" data-role="sec-text" data-cle="${escapeHtml(cle)}" data-sec-text data-sec-cle="${escapeHtml(cle)}" data-sec-title="${escapeHtml(sec.titre || '')}">${escapeHtml(sectionTexte(c, sec))}</p>
+    ${redactionTableHtml(sec.tableau)}
+    ${retouche}
+  </section>`;
+}
+
+function redCenterHtml(c) {
+  const list = orderedComponents();
+  if (state.reviewIdx >= list.length) {
+    return `<div class="rvia-done"><div class="rvia-done-inner">
+      <div class="rvia-done-icon"><i data-lucide="check-circle-2" style="width:32px;height:32px"></i></div>
+      <h2>Texte révisé</h2>
+      <p>Les ${confirmedCount()} composantes confirmées sont intégrées au rapport Word. Passez au carnet d'entretien, puis à la publication.</p>
+      <div style="display:flex;gap:10px;justify-content:center"><button class="btn-secondary" data-action="go-revision">Retour au dossier</button><button class="btn-primary" data-action="go-carnet">Carnet d'entretien</button></div>
+    </div></div>`;
+  }
+  if (state.redactionLoading) return `<div class="rd-paper">${spinnerBlock('Rédaction en cours…')}</div>`;
+  if (state.redactionMissing || state.redactionError || !state.redaction) {
+    return `<div class="rd-paper">${redactionBodyHtml()}</div>`;
+  }
+  const r = state.redaction;
+  const info = catInfo(c.cat);
+  const cote = coteRapportInfo(r.coteRapport);
+  const sections = orderedSections(r.sections);
+  const restantes = sectionsActives(r).filter(s => sectionStatut(c, s.cle) !== 'valide').length;
+  return `
+    <article class="rd-paper">
+      <header class="rd-paper-head">
+        <div class="rd-eyebrow">${escapeHtml(info.label)}${c.uniformat_code ? ' · ' + escapeHtml(c.uniformat_code) : ''}</div>
+        <div class="rd-title-row">
+          <h2>${escapeHtml(c.name || '—')}</h2>
+          <div class="cote-seg" role="radiogroup" aria-label="Cote du rapport">
+            ${['Bon', 'Passable', 'Mauvais'].map(k => `<button role="radio" aria-checked="${cote && cote.key === k}" class="${cote && cote.key === k ? 'on ' + k.toLowerCase() : ''}" data-action="set-cote-rapport" data-cote="${k}">${k}</button>`).join('')}
+          </div>
+        </div>
+      </header>
+      ${sections.map((s, i) => sectionRapportHtml(c, r, s, i)).join('')}
+    </article>
+    <div class="rd-footer">
+      <button class="btn-skip" data-action="rv-skip">Passer<i data-lucide="corner-down-right"></i></button>
+      <span class="rd-footer-note">${c.confirmed === 1 ? 'Composante confirmée.' : restantes ? `${restantes} section${restantes > 1 ? 's' : ''} à valider` : ''}</span>
+      <button class="btn-confirm" data-action="rv-confirm"><i data-lucide="check"></i>${c.confirmed === 1 ? 'Enregistrer et suivante' : 'Tout valider et suivante'}<span class="kbd">Ctrl ↵</span></button>
+    </div>`;
+}
+
+function redContextHtml(c) {
+  if (!c) return '';
+  const panel = state.redPanel || 'terrain';
+  const r = state.redaction;
+  const docs = r && Array.isArray(r.documents_utilises) ? r.documents_utilises : [];
+  const tab = (k, l) => `<button role="tab" aria-selected="${panel === k}" class="${panel === k ? 'on' : ''}" data-action="red-panel" data-p="${k}">${l}</button>`;
+  let body;
+  if (panel === 'donnees') {
+    const rep = replacementYear(c);
+    body = `<div class="ctx-meta">
+      <div class="rvia-meta-row"><span class="k">Cote de terrain</span><span class="v">${ratingPillHtml(c)}</span></div>
+      <div class="rvia-meta-row"><span class="k">Marqueur R</span><span class="v">${c.r_flag ? '<span class="r-pill">R</span>' : '—'}</span></div>
+      <div class="rvia-meta-row"><span class="k">Travaux majeurs reportés</span><span class="v">${c.travaux_reportes ? 'Oui' : 'Non'}</span></div>
+      <div class="rvia-meta-row"><span class="k">Quantité</span><span class="v">${escapeHtml(c.qty || '—')}</span></div>
+      <div class="rvia-meta-row"><span class="k">Année anticipée</span><span class="v">${rep ? rep.year : '—'}</span></div>
+      <div class="rvia-meta-row"><span class="k">Facettes</span><span class="v">${escapeHtml(facetSuffix(c) || '—')}</span></div>
+    </div>
+    <p class="ctx-hint">Les données chiffrées se corrigent dans la section « Durée de vie » ou dans l'étape Fonds de prévoyance.</p>`;
+  } else if (panel === 'sources') {
+    body = `<div class="ctx-sources">
+      <div class="rvia-meta-row"><span class="k">Rédaction</span><span class="v">${escapeHtml(SOURCE_LIBELLES[r && r.source] || '—')}</span></div>
+      <div class="rvia-meta-row"><span class="k">Exemples de la banque</span><span class="v">${r && r.exemples_utilises ? r.exemples_utilises : 0}</span></div>
+      ${docs.length ? `<div class="ctx-k">Faits tirés des documents du CA</div>${docs.map(f => `<div class="ctx-fact">${escapeHtml(f.texte)}<small>${escapeHtml(f.source || '')}</small></div>`).join('')}` : '<p class="ctx-hint">Aucun fait des documents du CA n\'a servi à ce texte.</p>'}
+    </div>`;
+  } else {
+    const photos = state.reviewPhotos;
+    const ri = ratingInfo(c.rating);
+    const champ = (k, v) => `<dt>${k}</dt><dd class="${v ? '' : 'muted'}">${escapeHtml(v || 'Non renseigné au terrain')}</dd>`;
+    body = `
+      ${state.reviewPhotosLoading ? spinnerBlock('Chargement des photos…') : photos.length ? `<div class="ctx-photos">${photos.map(p => `<div class="rvia-photo"><img src="${p.url}" alt=""><div class="rvia-photo-tag">${escapeHtml(p.tag)}</div></div>`).join('')}</div>` : '<div class="rvia-no-photos"><i data-lucide="camera-off" style="width:22px;height:22px"></i><div>Aucune photo au dossier</div></div>'}
+      <div class="ctx-k">Constat du terrain</div>
+      <div class="ctx-cote">${ri ? `<span class="ctx-cote-n" style="background:${ri.bg}">${ri.v}</span><b>${escapeHtml(ri.label)}</b>` : '<b>Non applicable</b>'}${c.delai_suggere ? `<span class="ctx-delai">· ${escapeHtml(c.delai_suggere)}</span>` : ''}</div>
+      <dl class="ctx-dl">${champ('Observation', c.observation)}${champ('Cause possible', c.cause_possible)}${champ('Conséquences', c.consequences)}</dl>
+      ${c.note && c.confirmed !== 1 ? `<div class="ctx-dictee"><div class="ctx-dictee-h"><i data-lucide="mic"></i>Note ou dictée du terrain</div><p>« ${escapeHtml(c.note)} »</p></div>` : ''}`;
+  }
+  return `<aside class="red-ctx cscr" aria-label="Contexte de la composante">
+    <div class="ctx-tabs" role="tablist">${tab('terrain', 'Terrain')}${tab('donnees', 'Données')}${tab('sources', `Sources${docs.length ? ' · ' + docs.length : ''}`)}</div>
+    <div class="ctx-body">${body}</div>
+  </aside>`;
+}
+
+function verifsPanelHtml() {
+  const v = state.verifs;
+  const libelle = { incoherence: 'Incohérence', donnee_manquante: 'Donnée manquante', non_documentee: 'Visite incomplète', terminologie: 'Terminologie' };
+  const body = !v ? spinnerBlock('Vérification…') : !v.length
+    ? '<p class="ctx-hint">Aucun problème relevé.</p>'
+    : v.map(x => `<div class="vf-card">
+        <div class="vf-type ${x.gravite}">${escapeHtml(libelle[x.type] || x.type)}</div>
+        ${x.name ? `<div class="vf-name">${escapeHtml(x.name)}${x.uniformat_code ? ' · ' + escapeHtml(x.uniformat_code) : ''}</div>` : ''}
+        <div class="vf-msg">${escapeHtml(x.message)}</div>
+        ${x.component_id ? `<button class="bq-btn" data-action="red-select" data-id="${escapeHtml(x.component_id)}">Aller au texte</button>` : ''}
+      </div>`).join('');
+  return `<aside class="red-ctx cscr" aria-label="Vérifications">
+    <div class="vf-head"><h2 class="cb-lbl">Vérifications automatiques</h2><span class="vf-count">${v ? v.length : ''}</span></div>
+    <p class="ctx-hint">Relevées dans tout le document avant la génération du Word.</p>
+    <button class="link-plain strong" data-action="refresh-verifs">Relancer les vérifications</button>
+    <div class="vf-list">${body}</div>
+  </aside>`;
+}
+
+function documentHtml() {
+  const list = orderedComponents();
+  const manquants = list.filter(c => !state.redactionCache[c.id] && c.done).length;
+  const g = state.docGenBusy;
+  const parCat = [];
+  CAT_ORDER.concat(['__autres']).forEach(k => {
+    const rows = list.filter(c => (k === '__autres' ? !CATS[c.cat] : c.cat === k));
+    if (rows.length) parCat.push({ label: k === '__autres' ? CAT_AUTRES.label : CATS[k].label, rows });
+  });
+  const bloc = (c) => {
+    const r = state.redactionCache[c.id];
+    const etat = etatRedaction(c);
+    const statut = etat === 'valide' ? '<span class="rd-ok"><i data-lucide="check"></i>Validé</span>'
+      : etat === 'manquant' ? '<span class="dc-pill warn">Donnée manquante</span>' : '<span class="dc-pill">À valider</span>';
+    let corps;
+    if (r) {
+      corps = orderedSections(r.sections).filter(s => s && s.actif !== false).map(s => `<p class="dc-p"><b>${escapeHtml(SECTION_LIBELLES[s.cle] || s.titre || '')}.</b> ${escapeHtml(sectionTexte(c, s))}</p>`).join('');
+    } else if (c.confirmed === 1 && c.note) {
+      corps = `<p class="dc-p">${escapeHtml(c.note)}</p>`;
+    } else {
+      corps = `<p class="dc-p muted">${c.done ? 'Texte non encore généré.' : 'Composante non documentée au terrain.'}</p>`;
+    }
+    return `<section class="dc-comp ${etat === 'a_valider' && r ? 'focus' : ''}">
+      <div class="dc-head"><h3>${escapeHtml(c.name || '—')} <span>${escapeHtml(c.uniformat_code || '')}</span></h3>${statut}<span class="rd-flex"></span><button class="link-plain strong" data-action="red-select" data-id="${escapeHtml(c.id)}">Ouvrir en détail</button></div>
+      ${corps}
+      ${etat !== 'valide' && r ? `<div class="dc-actions"><button class="btn-ink-sm" data-action="doc-valider" data-id="${escapeHtml(c.id)}">Valider</button></div>` : ''}
+    </section>`;
+  };
+  return `<div class="doc-wrap">
+    ${manquants ? `<div class="doc-banner">${g ? `<i data-lucide="loader-2" class="spin"></i><span>Génération des textes… ${g.fait} / ${g.total}</span>` : `<i data-lucide="sparkles"></i><span><b>${manquants} texte${manquants > 1 ? 's' : ''} pas encore généré${manquants > 1 ? 's' : ''}.</b> Générez-les pour lire l'étude d'un bout à l'autre.</span><button class="btn-ink-sm" data-action="doc-generer">Générer les textes</button>`}</div>` : ''}
+    <article class="doc-paper">
+      ${parCat.map((p, i) => `<div class="dcat"><div class="rd-eyebrow">Section 4.${i + 1}</div><h2>${escapeHtml(p.label)}</h2>${p.rows.map(bloc).join('')}</div>`).join('')}
+    </article>
+  </div>`;
+}
+
+function renderRedaction() {
+  if (!state.dossier) return `<div class="rev-shell">${spinnerBlock('Chargement…')}</div>`;
+  const c = currentRedComp();
+  const doc = state.redMode === 'document';
+  return `<div class="red-shell">
+    ${redTopbarHtml()}
+    ${state.revisionFlashError ? `<div class="red-flash">${errorBanner(state.revisionFlashError)}</div>` : ''}
+    <div class="red-body">
+      ${sommaireHtml()}
+      <main class="red-center cscr">${doc ? documentHtml() : redCenterHtml(c)}</main>
+      ${doc ? verifsPanelHtml() : (state.reviewIdx < orderedComponents().length ? redContextHtml(c) : '')}
+    </div>
+  </div>`;
+}
+
+/* ---------- Carnet d'entretien (B4) ---------- */
+
+function carnetPlanHtml(taches, annees) {
+  const comps = orderedComponents();
+  const parComp = new Map();
+  taches.forEach(t => {
+    const k = t.component_id || '__immeuble';
+    if (!parComp.has(k)) parComp.set(k, []);
+    parComp.get(k).push(t);
+  });
+  const lignesGroupe = [];
+  comps.filter(c => parComp.has(c.id)).forEach(c => lignesGroupe.push({ c, taches: parComp.get(c.id) }));
+  if (parComp.has('__immeuble')) lignesGroupe.push({ c: { id: '__immeuble', name: 'Immeuble', uniformat_code: '' }, taches: parComp.get('__immeuble') });
+  if (!lignesGroupe.length) return '';
+  const cols = `grid-template-columns: minmax(220px, 280px) repeat(${annees.length}, minmax(44px, 1fr));`;
+  const head = `<div class="pl-row pl-head" style="${cols}"><div class="pl-cell-name">Composante · tâche</div>${annees.map(y => `<div class="pl-year">${y}</div>`).join('')}</div>`;
+  const body = lignesGroupe.map(({ c, taches: ts }) => {
+    const rep = c.id !== '__immeuble' ? replacementYear(c) : null;
+    const grp = `<div class="pl-row pl-group" style="${cols}"><div class="pl-cell-name"><b>${escapeHtml(c.name)}</b><span>${escapeHtml(c.uniformat_code || '')}</span></div>${annees.map(y => `<div class="pl-cell">${rep && rep.year === y ? '<span class="pl-repl" title="Remplacement prévu à l\'étude">REMPL.</span>' : ''}</div>`).join('')}</div>`;
+    const rows = ts.map(t => {
+      const ans = anneesTache(t, annees);
+      const sel = state.tacheSel === t.id;
+      return `<button class="pl-row pl-task ${sel ? 'sel' : ''} ${t.statut === 'suggeree' ? 'sug' : ''}" style="${cols}" data-action="tache-select" data-id="${escapeHtml(t.id)}">
+        <div class="pl-cell-name"><b>${escapeHtml(t.nom)}</b><span>${escapeHtml(libelleFrequence(t.frequence_mois))}${t.statut === 'suggeree' ? ' · suggérée' : ''}</span></div>
+        ${annees.map(y => `<div class="pl-cell">${ans[y] ? (ans[y] > 1 ? `<span class="pl-dot n ${t.statut === 'suggeree' ? 'sug' : ''}">${ans[y]}</span>` : `<span class="pl-dot ${t.statut === 'suggeree' ? 'sug' : ''}"></span>`) : ''}</div>`).join('')}
+      </button>`;
+    }).join('');
+    return grp + rows;
+  }).join('');
+  return `<div class="pl-wrap cscr"><div class="pl-grid">${head}${body}</div></div>
+    <div class="pl-legend"><span><span class="pl-dot"></span>Tâche confirmée</span><span><span class="pl-dot sug"></span>Suggérée, à confirmer</span><span><span class="pl-repl">REMPL.</span>Remplacement prévu à l'étude</span></div>`;
+}
+
+function carnetListeHtml(taches) {
+  const nomComp = id => { const c = componentById(id); return c ? c.name : 'Immeuble'; };
+  return `<div class="tk-table">${taches.map(t => `
+    <button class="tk-line ${state.tacheSel === t.id ? 'sel' : ''}" data-action="tache-select" data-id="${escapeHtml(t.id)}">
+      <span class="tk-c1"><b>${escapeHtml(t.nom)}</b><span>${escapeHtml(nomComp(t.component_id))}</span></span>
+      <span class="tk-c2">${escapeHtml(libelleFrequence(t.frequence_mois))}</span>
+      <span class="tk-c3">${escapeHtml(t.prochaine || '—')}</span>
+      <span class="tk-c4">${t.statut === 'suggeree' ? '<span class="dc-pill">Suggérée</span>' : '<span class="rd-ok"><i data-lucide="check"></i>Confirmée</span>'}</span>
+    </button>`).join('')}</div>`;
+}
+
+function tachePanelHtml() {
+  const t = state.tacheNew ? null : (state.taches || []).find(x => x.id === state.tacheSel);
+  if (!t && !state.tacheNew) {
+    return `<aside class="tk-panel"><div class="tk-empty"><i data-lucide="calendar-clock"></i><p>Sélectionnez une tâche dans le plan pour la modifier, ou ajoutez-en une.</p><button class="btn-ink-sm" data-action="tache-new"><i data-lucide="plus"></i>Nouvelle tâche</button></div></aside>`;
+  }
+  const v = t || { nom: '', frequence_mois: 12, derniere: '', prochaine: '', realise_par: null, statut: 'confirmee' };
+  const comp = t && t.component_id ? componentById(t.component_id) : null;
+  const rp = (val, l) => `<button role="radio" aria-checked="${v.realise_par === val}" class="${v.realise_par === val ? 'on' : ''}" data-role="tache-realise" data-action="tache-realise" data-val="${val}">${l}</button>`;
+  return `<aside class="tk-panel">
+    ${t ? `<span class="dc-pill ${t.statut === 'suggeree' ? 'dashed' : ''}">${t.statut === 'suggeree' ? (t.source === 'catalogue' ? 'Suggérée · catalogue' : 'Suggérée') : t.source === 'terrain' ? 'Ajoutée au terrain' : 'Confirmée'}</span>` : '<span class="dc-pill">Nouvelle tâche</span>'}
+    <label class="tk-f"><span>Tâche</span><input id="tkNom" value="${escapeHtml(v.nom)}" placeholder="ex. Nettoyage des drains de toit"></label>
+    ${t ? `<div class="tk-comp">${escapeHtml(comp ? comp.name + (comp.uniformat_code ? ' · ' + comp.uniformat_code : '') : 'Immeuble')}</div>`
+      : `<label class="tk-f"><span>Composante</span><select id="tkComp"><option value="">Immeuble (général)</option>${orderedComponents().map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}${c.uniformat_code ? ' · ' + escapeHtml(c.uniformat_code) : ''}</option>`).join('')}</select></label>`}
+    <label class="tk-f"><span>Fréquence</span><select id="tkFreq">${FREQUENCES.map(f => `<option value="${f.mois}" ${Number(v.frequence_mois) === f.mois ? 'selected' : ''}>${escapeHtml(f.libelle)}</option>`).join('')}${v.frequence_mois && !FREQUENCES.some(f => f.mois === Number(v.frequence_mois)) ? `<option value="${v.frequence_mois}" selected>${escapeHtml(libelleFrequence(v.frequence_mois))}</option>` : ''}</select></label>
+    <div class="tk-two">
+      <label class="tk-f"><span>Dernière fois</span><input id="tkDerniere" value="${escapeHtml(v.derniere || '')}" placeholder="AAAA-MM"></label>
+      <label class="tk-f"><span>Prochaine</span><input id="tkProchaine" value="${escapeHtml(v.prochaine || '')}" placeholder="calculée"></label>
+    </div>
+    <div class="tk-f"><span>Réalisée par</span><div class="tk-seg" role="radiogroup">${rp('gestionnaire', 'Gestionnaire')}${rp('entrepreneur', 'Entrepreneur')}</div></div>
+    ${t && t.raison ? `<div class="tk-why"><b>Pourquoi cette tâche ?</b> ${escapeHtml(t.raison)}</div>` : ''}
+    <div class="tk-btns">
+      ${state.tacheNew
+        ? `<button class="btn-ink-sm grow" data-action="tache-save" data-statut="confirmee">Ajouter au carnet</button><button class="btn-outline-sm" data-action="tache-cancel">Annuler</button>`
+        : t.statut === 'suggeree'
+          ? `<button class="btn-ink-sm grow" data-action="tache-save" data-statut="confirmee">Confirmer</button><button class="btn-outline-sm" data-action="tache-save" data-statut="rejetee">Rejeter</button>`
+          : `<button class="btn-ink-sm grow" data-action="tache-save">Enregistrer</button><button class="btn-outline-sm" data-action="tache-delete">Supprimer</button>`}
+    </div>
+  </aside>`;
+}
+
+function renderCarnet() {
+  if (!state.dossier) return `<div class="rev-shell">${spinnerBlock('Chargement…')}</div>`;
+  const toutes = state.taches || [];
+  const sugg = toutes.filter(t => t.statut === 'suggeree');
+  const vue = state.carnetView || 'plan';
+  const visibles = vue === 'confirmer' ? sugg : toutes;
+  const y0 = new Date().getFullYear() + 1;
+  const annees = Array.from({ length: 10 }, (_, i) => y0 + i);
+  const tab = (k, l) => `<button role="tab" aria-selected="${vue === k}" class="${vue === k ? 'on' : ''}" data-action="carnet-vue" data-v="${k}">${l}</button>`;
+  let contenu;
+  if (state.tachesLoading && !state.tachesLoaded) contenu = spinnerBlock('Chargement du carnet…');
+  else if (!toutes.length) {
+    contenu = `<div class="card-block pad tk-start">
+      <h2 class="cb-lbl">Carnet vide</h2>
+      <p>Aucune tâche d'entretien n'a encore été saisie pour ce dossier. Partez des tâches courantes pour chaque type d'élément, puis confirmez-les une à une.</p>
+      <div class="tk-btns"><button class="btn-ink-sm" data-action="taches-suggerer" ${state.suggestBusy ? 'disabled' : ''}><i data-lucide="${state.suggestBusy ? 'loader-2' : 'sparkles'}" class="${state.suggestBusy ? 'spin' : ''}"></i>Proposer des tâches</button><button class="btn-outline-sm" data-action="tache-new"><i data-lucide="plus"></i>Tâche manuelle</button></div>
+    </div>`;
+  } else if (!visibles.length) {
+    contenu = `<div class="card-block ok-block"><i data-lucide="check-circle-2"></i><span><b>Aucune suggestion en attente.</b> Toutes les tâches du carnet sont confirmées.</span></div>`;
+  } else {
+    contenu = vue === 'liste' ? carnetListeHtml(visibles) : carnetPlanHtml(visibles, annees);
+  }
+  return `<div class="rev-shell">
+    ${dossierHeaderHtml('carnet', { titre: "Carnet d'entretien", actions: `<button class="btn-outline-sm" data-action="download-xlsx"><i data-lucide="download"></i>Exporter .xlsx</button><button class="btn-ink-sm" data-action="tache-new"><i data-lucide="plus"></i>Tâche</button>` })}
+    <div class="ck-body">
+      <main class="ck-main cscr">
+        ${state.revisionFlashError ? errorBanner(state.revisionFlashError) : ''}
+        <div class="ck-tabs" role="tablist">${tab('plan', 'Plan sur 10 ans')}${tab('liste', `Liste des tâches · ${toutes.length}`)}${tab('confirmer', `À confirmer · ${sugg.length}`)}</div>
+        ${sugg.length && vue !== 'confirmer' ? `<div class="doc-banner"><i data-lucide="sparkles"></i><span><b>${sugg.length} tâche${sugg.length > 1 ? 's' : ''} suggérée${sugg.length > 1 ? 's' : ''}</b> d'après le type de chaque composante. Confirmez-les avant de livrer le carnet.</span><button class="btn-outline-sm" data-action="carnet-vue" data-v="confirmer">Revoir une à une</button></div>` : ''}
+        ${vue === 'confirmer' && sugg.length > 1 ? `<div class="tk-bulk"><button class="btn-outline-sm" data-action="taches-confirmer-tout">Confirmer les ${sugg.length} suggestions</button></div>` : ''}
+        ${contenu}
+        ${toutes.length ? `<div class="tk-more"><button class="link-plain strong" data-action="taches-suggerer" ${state.suggestBusy ? 'disabled' : ''}>${state.suggestBusy ? 'Recherche…' : 'Proposer des tâches pour les composantes sans tâche'}</button></div>` : ''}
+      </main>
+      ${tachePanelHtml()}
+    </div>
   </div>`;
 }
 
@@ -1901,6 +2656,11 @@ function initEvents() {
     if (!t || !t.matches) return;
     if (t.matches('[data-role="login-email"]')) state.loginEmail = t.value;
     else if (t.matches('[data-role="login-password"]')) state.loginPassword = t.value;
+    else if (t.matches('[data-role="red-search"]')) { state.redSearch = t.value; render(); }
+    else if (t.matches('[data-role="sec-text"]')) {
+      const c = currentRedComp();
+      if (c) state.secDrafts[draftKey(c.id, t.getAttribute('data-cle'))] = t.innerText.trim();
+    }
   });
 
   app.addEventListener('click', (e) => {
@@ -1918,7 +2678,104 @@ function initEvents() {
         leaveReviewIA();
         state.revisionFlashError = null;
         state.screen = 'revision';
+        state.dossierTab = 'apercu';
         render();
+        break;
+      case 'go-fonds':
+        leaveReviewIA();
+        state.revisionFlashError = null;
+        state.screen = 'revision';
+        state.dossierTab = 'fonds';
+        render();
+        break;
+      case 'go-redaction':
+        state.revisionFlashError = null;
+        goRedaction(btn.getAttribute('data-id'));
+        break;
+      case 'go-carnet':
+        state.revisionFlashError = null;
+        goCarnet();
+        break;
+      case 'toggle-bloquants':
+        state.bloquantsTous = !state.bloquantsTous;
+        render();
+        break;
+      case 'refresh-verifs':
+        state.verifs = null;
+        render();
+        loadVerifications();
+        break;
+      case 'red-mode':
+        state.redMode = btn.getAttribute('data-mode') === 'document' ? 'document' : 'composante';
+        if (state.redMode === 'composante' && state.reviewIdx >= orderedComponents().length) state.reviewIdx = 0;
+        render();
+        break;
+      case 'red-filtre':
+        state.redFiltre = btn.getAttribute('data-f');
+        render();
+        break;
+      case 'red-select':
+        selectRedComp(btn.getAttribute('data-id'));
+        break;
+      case 'red-panel':
+        state.redPanel = btn.getAttribute('data-p');
+        render();
+        break;
+      case 'sec-valider':
+        validerSectionRapport(btn.getAttribute('data-cle'));
+        break;
+      case 'sec-restaurer':
+        restaurerVersionIA(btn.getAttribute('data-cle'));
+        break;
+      case 'sec-retoucher':
+        retoucherSection(btn.getAttribute('data-cle'), btn.getAttribute('data-mode'));
+        break;
+      case 'set-cote-rapport':
+        setCoteRapport(btn.getAttribute('data-cote'));
+        break;
+      case 'doc-generer':
+        genererTextesManquants();
+        break;
+      case 'doc-valider':
+        confirmerDepuisDocument(btn.getAttribute('data-id'));
+        break;
+      case 'carnet-vue':
+        state.carnetView = btn.getAttribute('data-v');
+        render();
+        break;
+      case 'tache-select':
+        state.tacheNew = null;
+        state.tacheSel = btn.getAttribute('data-id');
+        render();
+        break;
+      case 'tache-new':
+        if (state.screen !== 'carnet') { goCarnet(); }
+        state.tacheSel = null;
+        state.tacheNew = {};
+        render();
+        { const el = document.getElementById('tkNom'); if (el) el.focus(); }
+        break;
+      case 'tache-cancel':
+        state.tacheNew = null;
+        render();
+        break;
+      case 'tache-realise': {
+        const on = btn.classList.contains('on');
+        btn.parentNode.querySelectorAll('[data-role="tache-realise"]').forEach(b => { b.classList.remove('on'); b.setAttribute('aria-checked', 'false'); });
+        if (!on) { btn.classList.add('on'); btn.setAttribute('aria-checked', 'true'); }
+        break;
+      }
+      case 'tache-save':
+        saveTache(btn.getAttribute('data-statut'));
+        break;
+      case 'tache-delete':
+        supprimerTache();
+        break;
+      case 'taches-suggerer':
+        suggererTaches();
+        break;
+      case 'taches-confirmer-tout':
+        confirmerToutesSuggestions();
         break;
       case 'go-publier':
         state.publishError = null;
@@ -2018,7 +2875,7 @@ function initEvents() {
         rvSkip();
         break;
       case 'rv-confirm':
-        rvConfirm();
+        confirmerComposante();
         break;
       case 'publish':
         doPublish();
@@ -2074,7 +2931,20 @@ function initEvents() {
     if (t.matches('[data-role="year-cell"]')) { patchComponent(t.getAttribute('data-id'), { install_year: parseYear(t.textContent) }, { refetchProjection: true }); return; }
     if (t.matches('[data-role="comp-text"]') || t.matches('[data-role="comp-textarea"]')) { onCompTextBlur(t.getAttribute('data-id'), t.getAttribute('data-field'), t.value); return; }
     if (t.matches('[data-role="attr-value"]')) { onAttrValueBlur(t.getAttribute('data-id'), t.getAttribute('data-key'), t.value); return; }
+    if (t.matches('[data-role="red-donnee"]')) { saveDonneeRedaction(t.getAttribute('data-field'), t.value); return; }
+    if (t.matches('[data-role="bloquant-input"]')) {
+      const v = parseNum(t.value);
+      if (v == null) return;
+      patchComponent(t.getAttribute('data-id'), { [t.getAttribute('data-field')]: v }, { refetchProjection: true }).then(loadVerifications);
+      return;
+    }
   }, true);
+
+  // Ctrl/Cmd + Entrée : valider la composante et passer à la suivante.
+  document.addEventListener('keydown', (e) => {
+    if (state.screen !== 'redaction' || state.redMode === 'document') return;
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); confirmerComposante(); }
+  });
 }
 
 initEvents();
