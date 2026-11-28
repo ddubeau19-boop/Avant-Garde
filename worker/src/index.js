@@ -3304,8 +3304,12 @@ Réponds uniquement avec le texte de la note, sans guillemets ni préambule.`;
 const NBSP = " ";
 const FERMETURE_ENTRETIEN = "Pour le détail de planification annuelle, vous référer au tableur suivi d'entretien.";
 const FERMETURE_ATTENTION = "En suivi aux observations ci-haut, nous suggérons des visites de services dans les meilleurs délais. Sur place le professionnel ou le spécialiste pourra suggérer les correctifs appropriés.";
-const CARNET_ABSENT = "Aucun ''carnet d'entretien'' ou registre des travaux antérieurs n'a été fourni. Ainsi, aucune révision d'un ''carnet d'entretien'' n'a été possible. De plus, selon les informations obtenues, aucun travaux majeurs ou projet important n'ont été reportés ou rejetés au cours des dernières années.";
-const CARNET_REVISE = "Suite à la révision du carnet d'entretien existant et selon les confirmations obtenues auprès de l'administration, aucun travaux majeurs ou projet important n'ont été reportés ou rejetés au cours des dernières années.";
+// La dernière phrase dépend de la case « Travaux majeurs reportés ou rejetés »
+// cochée (ou non) sur la fiche de la composante lors de la visite.
+const CARNET_ABSENT = "Aucun ''carnet d'entretien'' ou registre des travaux antérieurs n'a été fourni. Ainsi, aucune révision d'un ''carnet d'entretien'' n'a été possible.";
+const CARNET_REVISE = "Suite à la révision du carnet d'entretien existant et selon les confirmations obtenues auprès de l'administration";
+const REPORTS_AUCUN = "aucun travail majeur ni projet important n'a été reporté ou rejeté au cours des dernières années.";
+const REPORTS_OUI = "des travaux majeurs ou projets importants ont été reportés ou rejetés pour cet élément au cours des dernières années.";
 const AVIS_BUDGETAIRE = "Les valeurs présentées sont des montants budgétaires exprimés en dollars actuels, avant planifications et taxes (Loi 16).";
 // ----------------------------------------------------------------------------
 // PIÈGE 1 — le gabarit maison transporte les notes de rédaction internes de son
@@ -3686,9 +3690,12 @@ function localisationMaison(component) {
   if (empl) morceaux.push(empl.toLowerCase());
   return morceaux.join(", ");
 }
-function phraseCarnet(dossier) {
+function phraseCarnet(dossier, component) {
   const info = infoBatiment(dossier);
-  return info?.documents?.carnet_entretien === "oui" ? CARNET_REVISE : CARNET_ABSENT;
+  const reports = component?.travaux_reportes ? REPORTS_OUI : REPORTS_AUCUN;
+  return info?.documents?.carnet_entretien === "oui"
+    ? `${CARNET_REVISE}, ${reports}`
+    : `${CARNET_ABSENT} De plus, selon les informations obtenues auprès de l'administration, ${reports}`;
 }
 function etatDeterministe(component, dossier) {
   const nom = sansNotesInternes(component?.name ?? "l'élément");
@@ -3744,6 +3751,7 @@ function faitsElement(component, dossier, ligne) {
     component?.cause_possible ? `Cause possible relevée : ${component.cause_possible}` : null,
     component?.note ? `Note de visite : ${component.note}` : null,
     component?.r_flag ? "Travaux prévus au carnet précédent et non effectués : oui" : null,
+    component?.travaux_reportes ? "Travaux majeurs ou projets importants reportés ou rejetés : oui" : null,
     info?.caracteristiques?.annee_construction ? `Année de construction de l'immeuble : ${info.caracteristiques.annee_construction}` : null,
     dossier?.built_year ? `Année de construction au dossier : ${dossier.built_year}` : null,
     dossier?.units ? `Nombre d'unités : ${dossier.units}` : null
@@ -3952,7 +3960,7 @@ async function genFicheElement(component, dossier, apiKey, opts = {}) {
     ? { texte: retenu, source: "valide" }
     : await etatDeLActif(component, dossier, apiKey, ligne, opts.exemples);
   const attention = attentionSpeciale(component);
-  const carnet = phraseCarnet(dossier);
+  const carnet = phraseCarnet(dossier, component);
   return {
     titre: code ? `${nom} (${code})` : nom,
     coteRapport: coteRapport(component?.rating),
@@ -4058,6 +4066,7 @@ components.patch("/:id", async (c) => {
     "confirmed",
     "rating",
     "r_flag",
+    "travaux_reportes",
     "observation",
     "cause_possible",
     "delai_suggere",
@@ -4083,10 +4092,13 @@ components.patch("/:id", async (c) => {
   try {
     await majComposante();
   } catch (err) {
-    // La colonne zones (zones de visite saisies à la main) est arrivée après la
-    // production : une base qui ne l'a pas encore la reçoit au premier usage.
-    if (!("zones" in body2) || !/no such column: zones/.test(String(err?.message ?? err))) throw err;
-    await c.env.DB.prepare("ALTER TABLE components ADD COLUMN zones TEXT").run();
+    // Les colonnes zones (zones de visite saisies à la main) et travaux_reportes
+    // sont arrivées après la production : une base qui ne les a pas encore les
+    // reçoit au premier usage.
+    const tardives = { zones: "zones TEXT", travaux_reportes: "travaux_reportes INTEGER NOT NULL DEFAULT 0" };
+    const manque = /no such column: (\w+)/.exec(String(err?.message ?? err))?.[1];
+    if (!manque || !(manque in tardives) || !(manque in body2)) throw err;
+    await c.env.DB.prepare(`ALTER TABLE components ADD COLUMN ${tardives[manque]}`).run();
     await majComposante();
   }
   const component = await c.env.DB.prepare("SELECT * FROM components WHERE id = ?1").bind(id).first();
