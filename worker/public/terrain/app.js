@@ -65,6 +65,224 @@ const DELAIS = ['à court terme', 'dans les 5 ans', 'à planifier', 'aucun suivi
 
 const ATTR_SUGGESTIONS = ['Année', 'Marque', 'Modèle', 'Capacité', 'Nombre', "D'origine"];
 
+/* ---------- Zones de visite ----------
+   Les catégories disent ce qu'est une composante ; les zones disent où on
+   l'inspecte. Une composante peut appartenir à plusieurs zones (les fenêtres
+   s'inspectent de l'extérieur ET dans une unité). La zone est déduite du nom,
+   du code Uniformat, de l'emplacement et de la catégorie ; l'ingénieur peut la
+   corriger sur la fiche (colonne components.zones, tableau JSON). */
+
+const ZONES = [
+  { key: 'exterieur',     label: 'Extérieur',                short: 'Extérieur',     icon: 'trees' },
+  { key: 'toiture',       label: 'Toiture',                  short: 'Toiture',       icon: 'house' },
+  { key: 'stationnement', label: 'Stationnement / sous-sol', short: 'Garage', icon: 'car' },
+  { key: 'communs',       label: 'Espaces communs',          short: 'Communs',       icon: 'door-closed' },
+  { key: 'mecanique',     label: 'Salle mécanique',          short: 'Mécanique',     icon: 'cog' },
+  { key: 'unite',         label: 'Dans une unité',           short: 'Unité',         icon: 'sofa' },
+];
+const ZONE_KEYS = ZONES.map(z => z.key);
+
+function zoneInfo(key) {
+  return ZONES.find(z => z.key === key) || null;
+}
+
+// Minuscules, sans accents, ponctuation → espaces. Sert à la recherche et aux règles.
+function norm(s) {
+  return String(s == null ? '' : s).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+// Règles par mots-clés, testées sur le nom + la variante normalisés.
+// L'ordre n'importe pas : toutes les règles qui correspondent s'additionnent.
+const ZONE_RULES = [
+  [/\btoit|toiture|solin|membrane|parapet|lanterneau|drain de toit|couverture/, ['toiture']],
+  [/gouttiere|descente pluviale|parement|maconnerie|brique|crepi|\bclin\b|revetement exterieur|scellants? de rencontre|scellants? d ouverture/, ['exterieur']],
+  [/amenagement|paysag|pavage|bordure|allee|voies? de circulation|cloture|muret|gazon|arbre|eclairage(s)? exterieur|appareils? d eclairage exterieur|stationnement exterieur/, ['exterieur']],
+  [/stationnement interieur|garage|dalle/, ['stationnement']],
+  [/fondation/, ['stationnement', 'exterieur']],
+  [/fenetre|portes? patio/, ['exterieur', 'unite']],
+  [/portes? d entree|imposte|vestibule/, ['exterieur', 'communs']],
+  [/portes? de service/, ['exterieur']],
+  [/balcon|terrasse/, ['exterieur', 'unite']],
+  [/corridor|\bhall\b|cage d escalier|escaliers? interieur|ascenseur|boites? aux lettres|placoplatre|peinture|revetement de sol|tapis|ceramique|interphone|portes? des unites/, ['communs']],
+  [/eclairage d urgence|panneau de sortie|alarme|avertisseur|detecteur|extincteur|appareils? d eclairage interieur/, ['communs']],
+  [/alimentation electrique|entree electrique|panneau electrique|distribution electrique|generatrice|transformateur/, ['mecanique']],
+  [/eau potable|reservoir|chauffe eau|eau chaude|pompe|surpresseur|gicleur|chaudiere|evacuation|sanitaire|pluvial|clapet|compteur|salles? de service|cvac.*commun/, ['mecanique']],
+  [/ventilation.*stationnement|chauffage.*stationnement/, ['stationnement']],
+  [/secheuse|salle de bain|plinthe|thermopompe murale|climatiseur|unite murale|privati/, ['unite']],
+  [/piscine exterieure/, ['exterieur']],
+  [/piscine interieure|spa|gym|salle commune/, ['communs']],
+];
+
+const ZONE_BY_CAT = {
+  terrain: ['exterieur'], structure: ['stationnement'], enveloppe: ['exterieur'],
+  ouvertures: ['exterieur', 'unite'], balcons: ['exterieur'], interieur: ['communs'],
+  equipements: ['communs'], cvac: ['mecanique'], electrique: ['mecanique'], plomberie: ['mecanique'],
+};
+
+function zoneFromUniformat(code) {
+  const c = String(code || '').toUpperCase();
+  if (!c) return null;
+  if (c.startsWith('G')) return ['exterieur'];
+  if (c.startsWith('B30')) return ['toiture'];
+  if (c.startsWith('B20') || c.startsWith('B40')) return ['exterieur'];
+  if (c.startsWith('B10')) return ['exterieur'];
+  if (c.startsWith('A')) return ['stationnement'];
+  if (c.startsWith('C')) return ['communs'];
+  if (c.startsWith('D')) return ['mecanique'];
+  return null;
+}
+
+// Zones saisies à la main (colonne zones) — tableau JSON ou liste séparée par des virgules.
+function manualZones(c) {
+  const raw = c && c.zones;
+  if (!raw) return null;
+  let arr = null;
+  if (Array.isArray(raw)) arr = raw;
+  else {
+    try { const v = JSON.parse(raw); if (Array.isArray(v)) arr = v; } catch (e) { arr = String(raw).split(','); }
+  }
+  if (!arr) return null;
+  arr = arr.map(s => String(s).trim()).filter(k => ZONE_KEYS.includes(k));
+  return arr.length ? arr : null;
+}
+
+// Élément que la fiche d'immeuble peut déclarer privatif (et donc hors de la visite d'unité).
+function privativeKey(c) {
+  const t = norm(`${c.name || ''} ${c.variante || ''}`);
+  if (/portes? patio|porte fenetre|portes fenetres/.test(t)) return 'portes_patio_privatives';
+  if (/fenetre/.test(t)) return 'fenetres_privatives';
+  if (/balcon/.test(t)) return 'balcons_privatifs';
+  if (/portes? des unites/.test(t)) return 'portes_privatives';
+  return null;
+}
+
+function autoZones(c) {
+  const out = new Set();
+  if (c.emplacement === 'stationnement') out.add('stationnement');
+  if (c.emplacement === 'corridors' || c.emplacement === 'escaliers') out.add('communs');
+  const t = norm(`${c.name || ''} ${c.variante || ''}`);
+  for (const [re, zs] of ZONE_RULES) if (re.test(t)) zs.forEach(z => out.add(z));
+  if (!out.size) (zoneFromUniformat(c.uniformat_code) || ZONE_BY_CAT[c.cat] || []).forEach(z => out.add(z));
+  if (!out.size) out.add('communs');
+  return ZONES.map(z => z.key).filter(k => out.has(k));
+}
+
+function componentZones(c) {
+  if (!c) return [];
+  let zs = manualZones(c) || autoZones(c);
+  // Un élément déclaré privatif dans la fiche d'immeuble ne fait pas partie de la visite d'unité
+  // (sauf si l'ingénieur l'y a remis à la main).
+  if (!manualZones(c) && zs.includes('unite')) {
+    const pk = privativeKey(c);
+    if (pk && immGet('caracteristiques', pk) === 'oui') zs = zs.filter(z => z !== 'unite');
+  }
+  return zs;
+}
+
+function inZone(c, zone) {
+  if (!zone) return true;
+  return componentZones(c).includes(zone);
+}
+
+/* ---------- Recherche tolérante ---------- */
+
+// Vocabulaire de chantier → termes présents dans les noms de composantes.
+const SYNONYMS = {
+  garage: ['stationnement', 'dalle'],
+  sous: ['stationnement', 'fondation'],
+  thermopompe: ['cvac', 'climatisation', 'chauffage'],
+  clim: ['climatisation', 'cvac'],
+  climatiseur: ['climatisation', 'cvac'],
+  fournaise: ['chauffage', 'cvac'],
+  patio: ['patio', 'fenetres'],
+  secheuse: ['ventilation', 'secheuse'],
+  toit: ['toiture', 'toit'],
+  couverture: ['toit', 'toiture'],
+  bardeau: ['toit', 'toiture'],
+  brique: ['maconnerie', 'parement'],
+  revetement: ['parement', 'revetement'],
+  calfeutrant: ['scellant', 'scellants'],
+  calfeutrage: ['scellant', 'scellants'],
+  joint: ['scellant', 'scellants'],
+  chauffe: ['reservoir', 'eau chaude'],
+  alarme: ['incendie', 'alarme'],
+  incendie: ['incendie', 'alarme', 'detecteur', 'gicleur'],
+  feu: ['incendie'],
+  gicleur: ['incendie', 'gicleur'],
+  electricite: ['electrique', 'alimentation', 'eclairage'],
+  elec: ['electrique', 'alimentation'],
+  panneau: ['electrique', 'alimentation', 'panneau'],
+  plomberie: ['eau', 'sanitaire', 'evacuation'],
+  drain: ['evacuation', 'pluvial'],
+  egout: ['sanitaire', 'evacuation'],
+  asphalte: ['pavage'],
+  pave: ['pavage', 'allee'],
+  trottoir: ['allee', 'pietonniere'],
+  terrasse: ['balcon', 'terrasse'],
+  rampe: ['garde corps', 'main courante'],
+  plancher: ['revetement de sol'],
+  tapis: ['revetement de sol'],
+  mur: ['placoplatre', 'parement', 'fondation'],
+  lumiere: ['eclairage'],
+  luminaire: ['eclairage'],
+  lampe: ['eclairage'],
+  boite: ['boites aux lettres'],
+  courrier: ['boites aux lettres'],
+  echangeur: ['ventilation'],
+  vrc: ['ventilation'],
+};
+
+function editDistance(a, b, max) {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (cur[j] < rowMin) rowMin = cur[j];
+    }
+    if (rowMin > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+// Un mot de la requête correspond s'il commence un mot de la fiche, via un synonyme,
+// ou à une faute de frappe près (comparé au début de chaque mot, pour la saisie en cours).
+// hay est précédé d'une espace : « ' ' + mot » ne trouve que des débuts de mots
+// (« eau » ne doit pas trouver « panneau »).
+function tokenMatches(tok, hay, words) {
+  if (hay.includes(' ' + tok)) return true;
+  for (const k of Object.keys(SYNONYMS)) {
+    if ((tok.length >= 3 && k.startsWith(tok)) || tok.startsWith(k)) {
+      if (SYNONYMS[k].some(syn => hay.includes(' ' + syn))) return true;
+    }
+  }
+  if (tok.length < 5) return false;
+  const max = tok.length >= 8 ? 2 : 1;
+  return words.some(w => {
+    if (w[0] !== tok[0] || w.length < tok.length - max) return false;
+    for (let L = tok.length - max; L <= tok.length + max; L++) {
+      if (L > 0 && L <= w.length && editDistance(tok, w.slice(0, L), max) <= max) return true;
+    }
+    return false;
+  });
+}
+
+function searchHay(c) {
+  return norm(`${c.name || ''} ${c.uniformat_code || ''} ${c.variante || ''}`);
+}
+
+function matchesSearch(c, q) {
+  const toks = norm(q).split(' ').filter(Boolean);
+  if (!toks.length) return true;
+  const hay = ' ' + searchHay(c);
+  const words = hay.trim().split(' ');
+  return toks.every(t => tokenMatches(t, hay, words));
+}
+
 /* ---------- Fiche d'immeuble ---------- */
 
 const IMM_DOCS = [
@@ -147,6 +365,17 @@ const state = {
   components: [],
   filter: 'all',
   search: '',
+
+  // Visite : où on se trouve dans le bâtiment (mémorisé par dossier sur l'appareil).
+  zone: null,            // null = toutes les zones · sinon une clé de ZONES
+  facade: null,          // AV | GA | ARR | DR, en zone Extérieur
+  unitNo: '',            // numéro de l'unité visitée, ajouté à l'étiquette des photos
+  recent: [],            // ids des dernières composantes touchées
+  quickRateId: null,     // ligne dont la cote rapide est ouverte
+  photoTargetId: null,   // composante visée par la photo rapide (null = « photo d'abord »)
+  uploadingFor: null,    // id de la composante dont une photo rapide est en cours d'envoi
+  pendingPhoto: null,    // { file, url } : photo prise, en attente d'association
+  pickerSearch: '',
 
   activeId: null,
   activeComponent: null,
@@ -328,6 +557,7 @@ function logout() {
     token: null, user: null, dossier: null, dossiers: [], components: [],
     activeComponent: null, activeId: null, projection: null, error: null,
     batiment: {}, naChosen: {}, loginError: null, screen: 'login',
+    zone: null, facade: null, unitNo: '', recent: [], quickRateId: null, pendingPhoto: null,
   });
   render();
 }
@@ -361,6 +591,43 @@ function parseJsonObject(raw) {
   } catch (e) { return {}; }
 }
 
+/* ---------- Mémoire de visite (par dossier, sur l'appareil) ---------- */
+
+const VISITE_KEY = 'cs_terrain_visite_';
+
+function loadVisite(dossierId) {
+  let v = {};
+  try { v = JSON.parse(localStorage.getItem(VISITE_KEY + dossierId) || '{}') || {}; } catch (e) { v = {}; }
+  state.zone = ZONE_KEYS.includes(v.zone) ? v.zone : null;
+  state.facade = POSITIONS.some(p => p.v === v.facade) ? v.facade : null;
+  state.unitNo = typeof v.unitNo === 'string' ? v.unitNo : '';
+  state.recent = Array.isArray(v.recent) ? v.recent.filter(x => typeof x === 'string').slice(0, 6) : [];
+}
+
+function saveVisite() {
+  if (!state.dossier) return;
+  try {
+    localStorage.setItem(VISITE_KEY + state.dossier.id, JSON.stringify({
+      zone: state.zone, facade: state.facade, unitNo: state.unitNo, recent: state.recent,
+    }));
+  } catch (e) { /* stockage indisponible : la visite fonctionne sans mémoire */ }
+}
+
+function touchRecent(id) {
+  if (!id) return;
+  state.recent = [id].concat(state.recent.filter(x => x !== id)).slice(0, 6);
+  saveVisite();
+}
+
+function setZone(zone) {
+  state.zone = zone && ZONE_KEYS.includes(zone) ? zone : null;
+  if (state.zone !== 'exterieur') state.facade = null;
+  state.quickRateId = null;
+  saveVisite();
+  window.scrollTo(0, 0);
+  render();
+}
+
 async function selectDossier(id) {
   state.screen = 'loading'; render();
   try {
@@ -373,6 +640,8 @@ async function selectDossier(id) {
     state.batiment = parseJsonObject(dossier.batiment_info);
     state.naChosen = {};
     state.filter = 'all'; state.search = '';
+    state.quickRateId = null; state.pendingPhoto = null;
+    loadVisite(id);
     state.screen = 'accueil';
     render();
     loadProjection(id);
@@ -401,6 +670,9 @@ async function loadProjection(id) {
    ============================================================ */
 
 async function openFiche(id) {
+  touchRecent(id);
+  closePhotoPicker();
+  state.quickRateId = null;
   state.activeId = id; state.screen = 'fiche'; state.aiResult = null;
   state.analyzing = false; state.recording = false; state.noteDraft = '';
   state.ficheLoading = true; state.activeComponent = null; state.error = null;
@@ -566,22 +838,37 @@ function triggerPhotoInput() {
   if (input) input.click();
 }
 
+// Étiquette d'unité ajoutée aux photos prises pendant la visite d'une unité.
+function photoUnitLabel() {
+  return state.zone === 'unite' ? String(state.unitNo || '').trim().slice(0, 20) : '';
+}
+
+async function uploadPhoto(componentId, file) {
+  const fd = new FormData();
+  fd.append('file', file);
+  const unite = photoUnitLabel();
+  if (unite) fd.append('unite', unite);
+  const res = await apiFetch(`/api/components/${componentId}/photos`, { method: 'POST', body: fd });
+  let data = null;
+  try { data = await res.json(); } catch (e2) {}
+  if (!res.ok) throw new Error((data && data.error) || 'Le téléversement de la photo a échoué.');
+  if (state.activeComponent && state.activeComponent.id === componentId) {
+    state.activeComponent = Object.assign({}, state.activeComponent, { photos: (state.activeComponent.photos || []).concat([data]) });
+  }
+  state.components = state.components.map(c => (c.id === componentId
+    ? Object.assign({}, c, { photos: (typeof c.photos === 'number' ? c.photos : (c.photos ? c.photos.length : 0)) + 1 })
+    : c));
+  touchRecent(componentId);
+  return data;
+}
+
 async function onPhotoFileChange(e) {
   const file = e.target.files && e.target.files[0];
   e.target.value = '';
   if (!file || !state.activeId) return;
   state.uploadingPhoto = true; state.error = null; render();
   try {
-    const fd = new FormData();
-    fd.append('file', file);
-    const res = await apiFetch(`/api/components/${state.activeId}/photos`, { method: 'POST', body: fd });
-    let data = null;
-    try { data = await res.json(); } catch (e2) {}
-    if (!res.ok) throw new Error((data && data.error) || 'Le téléversement de la photo a échoué.');
-    if (state.activeComponent) {
-      state.activeComponent = Object.assign({}, state.activeComponent, { photos: (state.activeComponent.photos || []).concat([data]) });
-    }
-    state.components = state.components.map(c => (c.id === state.activeId ? Object.assign({}, c, { photos: (c.photos || 0) + 1 }) : c));
+    const data = await uploadPhoto(state.activeId, file);
     state.uploadingPhoto = false;
     render();
     loadPhotoBlobs([data]);
@@ -589,6 +876,83 @@ async function onPhotoFileChange(e) {
     state.uploadingPhoto = false;
     if (e2.message !== 'SESSION_EXPIRED') { state.error = friendlyError(e2); render(); }
   }
+}
+
+/* ---------- capture rapide depuis la liste ---------- */
+
+// Photo directement sur une ligne (id) ou « photo d'abord » (id absent).
+function triggerQuickPhoto(id) {
+  if (!state.online) { showToast('Hors connexion : ajout de photo indisponible.'); return; }
+  state.photoTargetId = id || null;
+  const input = document.getElementById('quickPhotoInput');
+  if (input) input.click();
+}
+
+function compName(id) {
+  const c = state.components.find(x => x.id === id);
+  return c ? c.name : '';
+}
+
+async function sendQuickPhoto(id, file) {
+  state.uploadingFor = id; state.error = null; render();
+  try {
+    await uploadPhoto(id, file);
+    state.uploadingFor = null;
+    const u = photoUnitLabel();
+    showToast(`Photo ajoutée · ${compName(id)}${u ? ` · Unité ${u}` : ''}`);
+  } catch (e2) {
+    state.uploadingFor = null;
+    if (e2.message !== 'SESSION_EXPIRED') { state.error = friendlyError(e2); render(); }
+  }
+}
+
+function onQuickPhotoChange(e) {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  const target = state.photoTargetId;
+  state.photoTargetId = null;
+  if (target) { sendQuickPhoto(target, file); return; }
+  // Photo d'abord : on garde le fichier et on demande à quelle composante l'associer.
+  closePhotoPicker();
+  state.pendingPhoto = { file, url: URL.createObjectURL(file) };
+  state.pickerSearch = '';
+  render();
+}
+
+function closePhotoPicker() {
+  if (state.pendingPhoto && state.pendingPhoto.url) URL.revokeObjectURL(state.pendingPhoto.url);
+  state.pendingPhoto = null;
+  state.pickerSearch = '';
+}
+
+function attachPendingPhoto(id) {
+  const p = state.pendingPhoto;
+  if (!p) return;
+  const file = p.file;
+  closePhotoPicker();
+  sendQuickPhoto(id, file);
+}
+
+function toggleQuickRate(id) {
+  state.quickRateId = state.quickRateId === id ? null : id;
+  render();
+}
+
+// Cote en un geste : enregistre la cote et marque la composante documentée.
+// L'observation peut être complétée plus tard depuis la fiche.
+async function quickRate(id, raw) {
+  if (!state.online) { showToast('Hors connexion : modification non enregistrée.'); return; }
+  const isNa = raw === 'na';
+  const rating = isNa ? null : toInt(raw);
+  if (isNa) state.naChosen[id] = true; else delete state.naChosen[id];
+  const patch = { rating, done: 1 };
+  applyComponentPatch(id, patch);
+  state.quickRateId = null;
+  touchRecent(id);
+  const r = ratingInfo(rating) || RATING_NA;
+  showToast(`${compName(id)} · ${r.label}`);
+  try { await patchComponent(id, patch); } catch (e) { /* erreur déjà affichée */ }
 }
 
 /* ---------- AI analyze ---------- */
@@ -696,8 +1060,10 @@ async function saveFiche() {
   if (!state.online) { showToast('Hors connexion : impossible d’enregistrer.'); return; }
   const id = state.activeId;
   applyComponentPatch(id, { done: 1 });
-  state.screen = 'liste';
-  render();
+  // En visite par zone, « suivante » ouvre la prochaine composante à faire de la zone.
+  const next = state.zone ? nextInZone(id) : null;
+  if (next) openFiche(next.id);
+  else { state.screen = 'liste'; render(); }
   try { await patchComponent(id, { done: 1 }); } catch (e) { /* error already surfaced */ }
 }
 
@@ -801,18 +1167,52 @@ function computeStats() {
   return { total, done, todo, critical, photosTotal, pct: total ? Math.round((done / total) * 100) : 0 };
 }
 
+function statusOk(c, f) {
+  if (f === 'todo' && c.done) return false;
+  if (f === 'done' && !c.done) return false;
+  if (f === 'action' && !(c.done && c.rating >= 3)) return false;
+  return true;
+}
+
+// Périmètre de la visite en cours : zone choisie et, à l'extérieur, façade.
+// Une composante sans position de façade reste visible sur toutes les façades.
+function inScope(c) {
+  if (!inZone(c, state.zone)) return false;
+  if (state.zone === 'exterieur' && state.facade && c.position && c.position !== state.facade) return false;
+  return true;
+}
+
+function scopeComponents() {
+  return state.components.filter(inScope);
+}
+
 function filteredComponents() {
-  const f = state.filter, q = state.search.trim().toLowerCase();
-  return state.components.filter(c => {
-    if (f === 'todo' && c.done) return false;
-    if (f === 'done' && !c.done) return false;
-    if (f === 'action' && !(c.done && c.rating >= 3)) return false;
-    if (q) {
-      const hay = `${c.name || ''} ${c.uniformat_code || ''} ${c.variante || ''}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
+  const f = state.filter, q = state.search.trim();
+  return state.components.filter(c => inScope(c) && statusOk(c, f) && (!q || matchesSearch(c, q)));
+}
+
+// Résultats de recherche hors de la zone en cours, montrés à la suite.
+function outOfScopeMatches() {
+  const q = state.search.trim();
+  if (!q || !state.zone) return [];
+  return state.components.filter(c => !inScope(c) && statusOk(c, state.filter) && matchesSearch(c, q));
+}
+
+function zoneStats(zone) {
+  const all = state.components.filter(c => inZone(c, zone));
+  return { total: all.length, done: all.filter(c => c.done).length };
+}
+
+function nextInZone(afterId) {
+  const scope = scopeComponents();
+  const idx = scope.findIndex(c => c.id === afterId);
+  const ordered = idx >= 0 ? scope.slice(idx + 1).concat(scope.slice(0, idx)) : scope;
+  return ordered.find(c => !c.done && c.id !== afterId) || null;
+}
+
+// Zone principale d'une composante : la première de sa liste (ordre de ZONES).
+function primaryZone(c) {
+  return componentZones(c)[0] || 'communs';
 }
 
 function facetSuffix(c) {
@@ -851,11 +1251,22 @@ function rowVals(c) {
     sub, statusLabel, statusColor, statusBg, thumbBg, thumbColor, thumbIcon: info.icon,
     rflag: !!c.r_flag,
     aiTag: !!(c.ai_suggested && !c.done),
+    done: !!c.done, rating: c.rating, photoCount,
   };
 }
 
 function computeGroups() {
   const fl = filteredComponents();
+  if (state.zone) {
+    // En zone : liste à plat, « à faire » d'abord, les composantes faites ensuite.
+    const todo = fl.filter(c => !c.done), done = fl.filter(c => c.done);
+    const groups = [];
+    if (todo.length) groups.push({ key: 'z-todo', label: 'À faire', icon: 'circle-dashed', done: 0, total: todo.length, items: todo.map(rowVals) });
+    if (done.length) groups.push({ key: 'z-done', label: 'Faites', icon: 'circle-check', done: done.length, total: done.length, items: done.map(rowVals), dim: true });
+    const others = outOfScopeMatches();
+    if (others.length) groups.push({ key: 'z-other', label: 'Autres zones', icon: 'map', done: others.filter(c => c.done).length, total: others.length, items: others.map(rowVals) });
+    return groups;
+  }
   const known = Object.keys(CATS);
   const groups = known.map(k => {
     const all = state.components.filter(c => c.cat === k);
@@ -1209,8 +1620,56 @@ function immeubleHtml() {
 
 /* ---------- Liste des composantes ---------- */
 
+function zoneBarHtml() {
+  const all = `<button class="zone-btn ${!state.zone ? 'on' : ''}" data-action="set-zone" data-zone="">
+      <i data-lucide="layout-list"></i><span class="z-lbl">Tout</span><span class="z-cnt">${computeStats().done}/${computeStats().total}</span>
+    </button>`;
+  const btns = ZONES.map(z => {
+    const st = zoneStats(z.key);
+    if (!st.total && state.zone !== z.key) return '';
+    const complete = st.total > 0 && st.done === st.total;
+    return `<button class="zone-btn ${state.zone === z.key ? 'on' : ''} ${complete ? 'complete' : ''}" data-action="set-zone" data-zone="${z.key}">
+      <i data-lucide="${complete ? 'circle-check' : z.icon}"></i><span class="z-lbl">${esc(z.short)}</span><span class="z-cnt">${st.done}/${st.total}</span>
+    </button>`;
+  }).join('');
+  return `<div class="zone-bar">${all}${btns}</div>`;
+}
+
+function zoneContextHtml() {
+  if (state.zone === 'exterieur') {
+    const opts = [{ v: '', label: 'Toutes' }].concat(POSITIONS);
+    return `<div class="zone-ctx">
+      <span class="ctx-lbl">Façade</span>
+      <div class="seg seg-5">${opts.map(p => `<button class="seg-btn ${(state.facade || '') === p.v ? 'on' : ''}" data-action="set-facade" data-val="${p.v}">${p.v ? `<b>${p.v}</b>` : ''}<span>${esc(p.label)}</span></button>`).join('')}</div>
+    </div>`;
+  }
+  if (state.zone === 'unite') {
+    return `<div class="zone-ctx unit-ctx">
+      <label for="unitInput" class="ctx-lbl">Unité visitée</label>
+      <input id="unitInput" class="unit-input" data-role="unit-input" inputmode="text" maxlength="20" value="${esc(state.unitNo)}" placeholder="ex. 304">
+      <span class="ctx-hint">${state.unitNo.trim() ? `Photos étiquetées « Unité ${esc(state.unitNo.trim())} »` : 'Optionnel : étiquette les photos'}</span>
+    </div>`;
+  }
+  return '';
+}
+
+function recentHtml() {
+  if (state.search.trim()) return '';
+  const items = state.recent.map(id => state.components.find(c => c.id === id)).filter(Boolean).slice(0, 5);
+  if (!items.length) return '';
+  return `<div class="recent-row scr"><span class="ctx-lbl">Récentes</span>${items.map(c =>
+    `<button class="recent-chip ${c.done ? 'done' : ''}" data-action="open-fiche" data-id="${esc(c.id)}">${c.done ? '<i data-lucide="check"></i>' : ''}${esc(c.name)}</button>`).join('')}</div>`;
+}
+
 function listeHtml() {
-  const st = computeStats();
+  const scope = scopeComponents();
+  const st = {
+    total: scope.length,
+    todo: scope.filter(c => !c.done).length,
+    done: scope.filter(c => c.done).length,
+    critical: scope.filter(c => c.done && c.rating >= 3).length,
+  };
+  const all = computeStats();
   const chips = [
     { key: 'all', label: 'Tout', count: st.total },
     { key: 'todo', label: 'À faire', count: st.todo },
@@ -1219,45 +1678,112 @@ function listeHtml() {
   ];
   const chipsHtml = chips.map(c => `<button class="chip ${state.filter === c.key ? 'on' : ''}" data-action="filter" data-filter="${c.key}">${c.label} · ${c.count}</button>`).join('');
   const groups = computeGroups();
-  const missingAI = state.components.filter(c => c.ai_suggested && !c.done).length;
+  const missingAI = scope.filter(c => c.ai_suggested && !c.done).length;
   const groupsHtml = groups.map(g => `
-    <div class="grp">
-      <div class="grp-hdr"><i data-lucide="${g.icon}"></i><span class="lbl">${esc(g.label)}</span><span class="cnt">${g.done}/${g.total}</span><div class="rule"></div></div>
+    <div class="grp ${g.dim ? 'dim' : ''}">
+      <div class="grp-hdr"><i data-lucide="${g.icon}"></i><span class="lbl">${esc(g.label)}</span><span class="cnt">${g.key.startsWith('z-') ? g.total : `${g.done}/${g.total}`}</span><div class="rule"></div></div>
       ${g.items.map(rowHtml).join('')}
     </div>`).join('');
+  const z = zoneInfo(state.zone);
+  const zoneDone = z && st.total > 0 && st.todo === 0;
   return `
   <div class="scr-liste">
     <div class="hdr">
       <div class="hdr-row">
         <button class="hdr-back" data-action="go-accueil"><i data-lucide="chevron-left"></i>Dossier</button>
-        <span class="hdr-count">${st.done}/${st.total}</span>
+        <span class="hdr-count">${all.done}/${all.total}</span>
       </div>
-      <h2>Composantes</h2>
-      <div class="search-box"><i data-lucide="search"></i><input id="searchInput" data-role="search-input" placeholder="Rechercher une composante…" value="${esc(state.search)}"></div>
+      <h2>${z ? esc(z.label) : 'Composantes'}</h2>
+      <div class="ctx-lbl where">Où êtes-vous ?</div>
+      ${zoneBarHtml()}
+      ${zoneContextHtml()}
+      <div class="search-box"><i data-lucide="search"></i><input id="searchInput" data-role="search-input" type="search" autocomplete="off" placeholder="${z ? `Rechercher (${esc(z.short.toLowerCase())} d'abord)…` : 'Rechercher une composante…'}" value="${esc(state.search)}">${state.search ? '<button class="search-clear" data-action="clear-search" aria-label="Effacer la recherche"><i data-lucide="x"></i></button>' : ''}</div>
       <div class="chip-row scr">${chipsHtml}</div>
     </div>
+    ${recentHtml()}
+    ${zoneDone ? `<div class="zone-done-banner"><i data-lucide="circle-check"></i><div class="txt"><b>${esc(z.label)} : tout est documenté.</b> Vous pouvez passer à la zone suivante.</div></div>` : ''}
     ${missingAI > 0 ? `<div class="missing-banner"><i data-lucide="scan-search"></i><div class="txt"><b>${missingAI} composante${missingAI > 1 ? 's' : ''} suggérée${missingAI > 1 ? 's' : ''}</b> par l'IA, non visitée${missingAI > 1 ? 's' : ''}</div></div>` : ''}
     <div class="list-body">
-      ${groupsHtml || `<div class="empty-state">Aucune composante ne correspond à ce filtre.</div>`}
+      ${groupsHtml || `<div class="empty-state">${z && !state.search ? `Aucune composante dans la zone « ${esc(z.label)} ». Corrigez la zone d'une composante depuis sa fiche.` : 'Aucune composante ne correspond à ce filtre.'}</div>`}
     </div>
-    <div class="bottom-bar"><button class="btn-dark" data-action="go-synth"><i data-lucide="flag"></i>Terminer la visite</button></div>
+    <input type="file" accept="image/*" capture="environment" id="quickPhotoInput" data-role="quick-photo-input" style="display:none">
+    <div class="bottom-bar">
+      <button class="btn-photo-first" data-action="photo-first" ${!state.online ? 'disabled' : ''} aria-label="Prendre une photo puis choisir la composante"><i data-lucide="camera"></i></button>
+      <button class="btn-dark" data-action="go-synth"><i data-lucide="flag"></i>Terminer la visite</button>
+    </div>
+    ${photoPickerHtml()}
   </div>`;
 }
 
+function quickRateHtml(r) {
+  const naOn = r.done && r.rating == null;
+  const opts = RATINGS.map(x => `<button class="qr-opt ${r.done && r.rating === x.v ? 'on' : ''}" data-action="quick-rate" data-id="${esc(r.id)}" data-rating="${x.v}" style="--c:${x.color};--bg:${x.bg}"><b>${x.v}</b><span>${esc(x.pill)}</span></button>`).join('');
+  return `<div class="quick-rate">${opts}<button class="qr-opt ${naOn ? 'on' : ''}" data-action="quick-rate" data-id="${esc(r.id)}" data-rating="na" style="--c:${RATING_NA.color};--bg:${RATING_NA.bg}"><b>na</b><span>Non appl.</span></button></div>`;
+}
+
 function rowHtml(r) {
-  return `<button class="comp-row" data-action="open-fiche" data-id="${esc(r.id)}">
-    <div class="comp-thumb" style="background:${r.thumbBg};color:${r.thumbColor}"><i data-lucide="${r.thumbIcon}"></i></div>
-    <div class="comp-mid">
-      <div class="name">${esc(r.name)}${r.code ? `<span class="code">${esc(r.code)}</span>` : ''}</div>
-      ${r.facets ? `<div class="facets">${esc(r.facets)}</div>` : ''}
-      <div class="sub">${esc(r.sub)}</div>
-      ${r.aiTag ? `<div class="ai-tag">Suggéré IA</div>` : ''}
+  const open = state.quickRateId === r.id;
+  const uploading = state.uploadingFor === r.id;
+  return `<div class="comp-row ${open ? 'open' : ''} ${r.done ? 'is-done' : ''}">
+    <div class="comp-line">
+      <button class="comp-main" data-action="open-fiche" data-id="${esc(r.id)}">
+        <div class="comp-thumb" style="background:${r.thumbBg};color:${r.thumbColor}"><i data-lucide="${r.thumbIcon}"></i></div>
+        <div class="comp-mid">
+          <div class="name">${esc(r.name)}${r.code ? `<span class="code">${esc(r.code)}</span>` : ''}</div>
+          ${r.facets ? `<div class="facets">${esc(r.facets)}</div>` : ''}
+          <div class="sub">${esc(r.sub)}</div>
+          ${r.aiTag ? `<div class="ai-tag">Suggéré IA</div>` : ''}
+        </div>
+      </button>
+      <div class="comp-end">
+        <button class="status-pill as-btn" data-action="quick-rate-toggle" data-id="${esc(r.id)}" style="background:${r.statusBg};color:${r.statusColor}" aria-expanded="${open}" aria-label="Coter rapidement">${esc(r.done ? r.statusLabel : 'Coter')}<i data-lucide="${open ? 'chevron-up' : 'chevron-down'}"></i></button>
+        <div class="end-row">
+          ${r.rflag ? `<span class="r-pill">R</span>` : ''}
+          <button class="quick-cam ${uploading ? 'busy' : ''}" data-action="quick-photo" data-id="${esc(r.id)}" ${!state.online || uploading ? 'disabled' : ''} aria-label="Photo rapide">
+            <i data-lucide="${uploading ? 'loader-2' : 'camera'}" class="${uploading ? 'spin' : ''}"></i>${r.photoCount ? `<span class="n">${r.photoCount}</span>` : ''}
+          </button>
+        </div>
+      </div>
     </div>
-    <div class="comp-end">
-      <span class="status-pill" style="background:${r.statusBg};color:${r.statusColor}">${esc(r.statusLabel)}</span>
-      ${r.rflag ? `<span class="r-pill">R</span>` : ''}
+    ${open ? quickRateHtml(r) : ''}
+  </div>`;
+}
+
+// Feuille « photo d'abord » : la photo est prise, on choisit la composante.
+// Ordre proposé : récentes, puis la zone en cours (à faire d'abord), puis le reste via la recherche.
+function photoPickerHtml() {
+  const p = state.pendingPhoto;
+  if (!p) return '';
+  const q = state.pickerSearch.trim();
+  let list;
+  if (q) {
+    const inS = state.components.filter(c => inScope(c) && matchesSearch(c, q));
+    const outS = state.components.filter(c => !inScope(c) && matchesSearch(c, q));
+    list = inS.concat(outS);
+  } else {
+    const rec = state.recent.map(id => state.components.find(c => c.id === id)).filter(Boolean).slice(0, 3);
+    const scope = scopeComponents().filter(c => !rec.includes(c));
+    list = rec.concat(scope.filter(c => !c.done), scope.filter(c => c.done));
+  }
+  list = list.slice(0, 40);
+  const recIds = new Set(q ? [] : state.recent.slice(0, 3));
+  const z = zoneInfo(state.zone);
+  return `<div class="sheet-backdrop" data-action="picker-cancel"></div>
+  <div class="sheet" role="dialog" aria-label="Associer la photo">
+    <div class="sheet-hdr">
+      <img class="sheet-thumb" src="${p.url}" alt="">
+      <div class="sheet-ttl"><b>Associer la photo à…</b><span>${z ? esc(z.label) : 'Toutes les zones'}${photoUnitLabel() ? ` · Unité ${esc(photoUnitLabel())}` : ''}</span></div>
+      <button class="sheet-x" data-action="picker-cancel" aria-label="Annuler"><i data-lucide="x"></i></button>
     </div>
-  </button>`;
+    <div class="search-box"><i data-lucide="search"></i><input id="pickerSearch" data-role="picker-search" type="search" autocomplete="off" placeholder="Rechercher une composante…" value="${esc(state.pickerSearch)}"></div>
+    <div class="sheet-list">
+      ${list.map(c => `<button class="pick-row" data-action="picker-pick" data-id="${esc(c.id)}">
+        <i data-lucide="${recIds.has(c.id) ? 'history' : catInfo(c.cat).icon}"></i>
+        <span class="nm">${esc(c.name)}${c.position ? ` <em>${esc(c.position)}</em>` : ''}</span>
+        ${c.done ? '<i data-lucide="check" class="ok"></i>' : ''}
+      </button>`).join('') || '<div class="empty-state">Aucune composante trouvée.</div>'}
+    </div>
+  </div>`;
 }
 
 /* ---------- Fiche composante ---------- */
@@ -1305,6 +1831,32 @@ function facetsHtml(c) {
     <div class="facet-lbl">Variante de matériau ou de type</div>
     <input id="varianteInput" class="fld-input" data-role="comp-text" data-field="variante" value="${esc(c.variante || '')}" placeholder="ex. Modules de béton, Bois traité">
   </div>`;
+}
+
+function ficheZonesHtml(c) {
+  const zs = componentZones(c);
+  const manual = !!manualZones(c);
+  const btns = ZONES.map(z => `<button class="zone-pick ${zs.includes(z.key) ? 'on' : ''}" data-action="toggle-comp-zone" data-zone="${z.key}"><i data-lucide="${z.icon}"></i>${esc(z.short)}</button>`).join('');
+  return `
+      <div class="sec-head" style="margin-top:26px">
+        <span class="section-lbl" style="margin:0">Zones de visite</span>
+        ${manual ? '<button class="link-btn" data-action="reset-comp-zones">Rétablir automatique</button>' : '<span class="zone-auto">automatique</span>'}
+      </div>
+      <div class="zone-picks">${btns}</div>`;
+}
+
+function onToggleCompZone(zone) {
+  const c = state.activeComponent;
+  if (!c || !ZONE_KEYS.includes(zone)) return;
+  const cur = componentZones(c);
+  const next = cur.includes(zone) ? cur.filter(z => z !== zone) : cur.concat([zone]);
+  if (!next.length) { showToast('Une composante doit appartenir à au moins une zone.'); return; }
+  const ordered = ZONE_KEYS.filter(k => next.includes(k));
+  if (saveCompField('zones', JSON.stringify(ordered), { force: true })) render();
+}
+
+function onResetCompZones() {
+  if (saveCompField('zones', null, { force: true })) render();
 }
 
 function attributsHtml(c) {
@@ -1411,6 +1963,8 @@ function ficheHtml() {
       </div>
       ${state.facetsOpen ? `<div class="facets-wrap">${facetsHtml(c)}</div>` : `<div class="facets-summary">${esc(facetSuffix(c) || 'Position de façade, emplacement, variante — au besoin.')}</div>`}
 
+      ${ficheZonesHtml(c)}
+
       <div class="section-lbl" style="margin-top:26px">Données techniques</div>
       <div class="field-grid">
         <div>
@@ -1477,14 +2031,21 @@ function aiResultHtml(r, c) {
 function syntheseHtml() {
   const st = computeStats();
   const missing = state.components.filter(c => !c.done);
-  const missingHtml = missing.map(c => {
-    const info = catInfo(c.cat);
-    return `<button class="coverage-item" data-action="open-fiche" data-id="${esc(c.id)}">
+  // Ce qui manque, regroupé par zone principale : on sait où retourner avant de partir.
+  const missingHtml = ZONES.map(z => {
+    const items = missing.filter(c => primaryZone(c) === z.key);
+    if (!items.length) return '';
+    return `<div class="coverage-zone"><i data-lucide="${z.icon}"></i><span>${esc(z.label)}</span><b>${items.length}</b></div>` + items.map(c => {
+      const info = catInfo(c.cat);
+      return `<button class="coverage-item" data-action="open-fiche" data-id="${esc(c.id)}">
       <i data-lucide="${info.icon}"></i>
       <div class="mid"><div class="n">${esc(c.name)}</div><div class="c">${esc(info.label)}</div></div>
       <span class="go">Documenter →</span>
     </button>`;
+    }).join('');
   }).join('');
+  const missingZones = ZONES.filter(z => missing.some(c => primaryZone(c) === z.key))
+    .map(z => `${missing.filter(c => primaryZone(c) === z.key).length} ${z.short.toLowerCase()}`);
 
   const proj = state.projection;
   const scenario = recommendedScenario(proj);
@@ -1507,7 +2068,7 @@ function syntheseHtml() {
       <div class="coverage-card">
         <div class="coverage-hdr">
           <div class="row"><i data-lucide="alert-triangle"></i><span>Avant de quitter le site</span></div>
-          <div class="body">${missing.length} composante${missing.length > 1 ? 's' : ''} non documentée${missing.length > 1 ? 's' : ''}. Vérifiez-les maintenant.</div>
+          <div class="body">${missing.length} composante${missing.length > 1 ? 's' : ''} non documentée${missing.length > 1 ? 's' : ''} (${esc(missingZones.join(' · '))}). Vérifiez-les maintenant.</div>
         </div>
         ${missingHtml}
       </div>` : ''}
@@ -1556,10 +2117,21 @@ function onRootClick(e) {
     case 'select-dossier': selectDossier(t.dataset.id); break;
     case 'go-accueil': state.screen = 'accueil'; render(); break;
     case 'go-immeuble': state.screen = 'immeuble'; render(); break;
-    case 'go-liste': state.screen = 'liste'; render(); break;
+    case 'go-liste': state.screen = 'liste'; state.quickRateId = null; render(); break;
     case 'go-synth': state.screen = 'synthese'; render(); break;
     case 'open-fiche': openFiche(t.dataset.id); break;
     case 'filter': state.filter = t.dataset.filter; render(); break;
+    case 'set-zone': setZone(t.dataset.zone); break;
+    case 'set-facade': state.facade = t.dataset.val || null; saveVisite(); render(); break;
+    case 'clear-search': state.search = ''; render(); { const el = document.getElementById('searchInput'); if (el) el.focus(); } break;
+    case 'quick-rate-toggle': toggleQuickRate(t.dataset.id); break;
+    case 'quick-rate': quickRate(t.dataset.id, t.dataset.rating); break;
+    case 'quick-photo': triggerQuickPhoto(t.dataset.id); break;
+    case 'photo-first': triggerQuickPhoto(null); break;
+    case 'picker-pick': attachPendingPhoto(t.dataset.id); break;
+    case 'picker-cancel': closePhotoPicker(); render(); break;
+    case 'toggle-comp-zone': onToggleCompZone(t.dataset.zone); break;
+    case 'reset-comp-zones': onResetCompZones(); break;
     case 'add-photo': triggerPhotoInput(); break;
     case 'analyze': analyze(); break;
     case 'apply-ai': applyAi(); break;
@@ -1596,6 +2168,14 @@ function onRootInput(e) {
   if (t.matches('[data-role="search-input"]')) {
     state.search = t.value;
     render();
+  } else if (t.matches('[data-role="picker-search"]')) {
+    state.pickerSearch = t.value;
+    render();
+  } else if (t.matches('[data-role="unit-input"]')) {
+    state.unitNo = t.value;
+    saveVisite();
+    const hint = document.querySelector('.unit-ctx .ctx-hint');
+    if (hint) hint.textContent = t.value.trim() ? `Photos étiquetées « Unité ${t.value.trim()} »` : 'Optionnel : étiquette les photos';
   } else if (t.matches('[data-role="note-fallback-text"]')) {
     state.noteDraft = t.value;
   } else if (t.matches('[data-role="attr-key-draft"]')) {
@@ -1612,6 +2192,7 @@ function onRootInput(e) {
 function onRootChange(e) {
   const t = e.target;
   if (t.matches && t.matches('[data-role="photo-file-input"]')) onPhotoFileChange(e);
+  else if (t.matches && t.matches('[data-role="quick-photo-input"]')) onQuickPhotoChange(e);
 }
 
 function onRootFocusout(e) {
@@ -1643,6 +2224,9 @@ root.addEventListener('input', onRootInput);
 root.addEventListener('change', onRootChange);
 root.addEventListener('focusout', onRootFocusout);
 root.addEventListener('submit', onRootSubmit);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.pendingPhoto) { closePhotoPicker(); render(); }
+});
 
 window.addEventListener('online', () => { state.online = true; render(); });
 window.addEventListener('offline', () => { state.online = false; showToast('Vous êtes hors connexion.'); render(); });
