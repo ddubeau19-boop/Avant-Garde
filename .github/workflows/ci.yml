@@ -5,20 +5,30 @@ name: CI
 # dans les règles de protection de la branche — refuser la fusion tant qu'elles
 # ne passent pas. C'est la protection de branche qui bloque, le CI qui juge.
 
+# Une PR déclenchait deux exécutions identiques à chaque poussée (push sur la
+# branche + pull_request), et chaque fusion relançait encore tout. Désormais :
+# les PR sont vérifiées par l'événement pull_request seul, le tronc par push.
+# Les branches sans PR ne mobilisent plus de runner pour rien.
 on:
   pull_request:
+  # Le tronc (branche par défaut du dépôt). GitHub n'accepte pas d'expression
+  # ici : si la branche par défaut change, mettre son nom à jour dans cette liste.
   push:
-    branches: ['**']
+    branches: [main, claude/great-dirac-yf38w3]
+  workflow_dispatch:
 
-# Deux poussées coup sur coup sur la même branche : la première vérification est
-# annulée, seule la plus récente compte. Évite que deux exécutions se répondent
-# dans le désordre et qu'un vieux « vert » vienne valider un état dépassé.
+# Deux poussées coup sur coup sur la même PR : la première vérification est
+# annulée, seule la plus récente compte. Sur le tronc on n'annule jamais une
+# vérification en cours (le déploiement en dépend) : elles s'enchaînent.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+env:
+  WRANGLER_VERSION: '4.42.0'
 
 jobs:
   verification:
@@ -30,6 +40,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      # wrangler était retéléchargé à chaque exécution (≈ 1 min). Le cache npm
+      # le garde d'une exécution à l'autre ; la version est figée pour la clé.
+      - name: Cache npm (wrangler)
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-wrangler-${{ env.WRANGLER_VERSION }}
 
       # src/index.js est un bundle de 42 000 lignes fusionné à la main plus
       # d'une fois. Un marqueur oublié est syntaxiquement invalide et partirait
@@ -53,7 +71,7 @@ jobs:
       # rien à confier au CI.
       - name: Build du worker (dry-run)
         working-directory: worker
-        run: npx --yes wrangler@4 deploy --dry-run --outdir /tmp/ci-build
+        run: npx --yes wrangler@${{ env.WRANGLER_VERSION }} deploy --dry-run --outdir /tmp/ci-build
 
       # schema.sql est la seule définition de la base : s'il ne s'exécute plus,
       # la base n'est plus reproductible et personne ne s'en aperçoit avant
@@ -86,19 +104,33 @@ jobs:
           echo "::warning::Commit poussé directement sur ${{ github.ref_name }} sans passer par une pull request."
           echo "Activez la protection de branche pour que ce chemin soit fermé, pas seulement signalé."
 
+  # Chaque fusion déployait, et plusieurs fusions rapprochées empilaient autant
+  # de déploiements : chacun recycle les instances du worker (démarrage à froid
+  # d'un bundle de 44 000 lignes), d'où les lenteurs pendant qu'on travaille.
+  # Ce groupe ne garde qu'un déploiement en cours et un seul en attente : trois
+  # fusions d'affilée donnent deux déploiements, le dernier portant tout.
+  # Un déploiement commencé n'est jamais interrompu à mi-chemin.
   deploiement:
     name: Déploiement en production
     needs: verification
     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
+    concurrency:
+      group: deploiement-production
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Cache npm (wrangler)
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-wrangler-${{ env.WRANGLER_VERSION }}
       - name: Déployer le worker
         working-directory: worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx --yes wrangler@4 deploy
+        run: npx --yes wrangler@${{ env.WRANGLER_VERSION }} deploy
