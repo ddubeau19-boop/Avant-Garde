@@ -2081,11 +2081,11 @@ async function retirerCaptureReperage(pid) {
 
 async function analyserReperage() {
   const R = state.reperage;
-  if (!R || R.analyseEnCours || !R.photos.length) return;
+  if (!R || R.analyseEnCours) return;
   if (!state.online) { showToast('Le pré-tri par l’IA demande du réseau.'); return; }
   R.analyseEnCours = true; state.error = null; render();
   try {
-    const r = await apiJson(`/api/dossiers/${R.dossierId}/reperage/analyser`, { method: 'POST' }, { timeout: 120000 });
+    const r = await apiJson(`/api/dossiers/${R.dossierId}/reperage/analyser`, { method: 'POST' }, { timeout: 240000 });
     R.analyse = r.analyse || null;
     R.historique = [];
     R.tri = cartesReperage().length > 0;
@@ -2112,10 +2112,11 @@ function integrerComposante(comp) {
   state.inactifs = tous.filter(c => c.actif === 0).sort(ordre);
 }
 
+// L'IA juge la probabilité dans cet immeuble (gabarit + indices des captures).
 const LIBELLES_VERDICT = {
-  present:   { txt: 'Visible sur les images', couleur: 'var(--green)' },
-  absent:    { txt: 'Absente des images', couleur: 'var(--orange)' },
-  incertain: { txt: 'Pas visible d’ici', couleur: 'var(--ink-500)' },
+  present:   { txt: 'Probable dans cet immeuble', couleur: 'var(--green)' },
+  absent:    { txt: 'Peu probable dans cet immeuble', couleur: 'var(--orange)' },
+  incertain: { txt: 'À vérifier sur place', couleur: 'var(--ink-500)' },
 };
 
 // Les cartes à trier. Par défaut, seulement celles où l'IA propose un
@@ -2873,7 +2874,7 @@ function immeubleHtml() {
 
 function reperageResumeAccueil() {
   const R = state.reperage;
-  if (!R || !state.dossier || R.dossierId !== state.dossier.id || !R.analyse) return 'Captures Street View et satellite : l’IA pré-trie les composantes';
+  if (!R || !state.dossier || R.dossierId !== state.dossier.id || !R.analyse) return 'L’IA pré-trie la liste selon le gabarit du syndicat et les captures Street View';
   const b = bilanReperage();
   if (b.aTrier) return `${b.aTrier} carte${b.aTrier > 1 ? 's' : ''} à trier · ${b.triees} triée${b.triees > 1 ? 's' : ''}`;
   return `Pré-tri fait · ${b.triees} carte${b.triees > 1 ? 's' : ''} triée${b.triees > 1 ? 's' : ''}`;
@@ -2954,12 +2955,12 @@ function reperageHtml() {
   const a = R.analyse;
   const bilanHtml = a ? `
     <div class="rep-bilan">
-      <div class="rep-bilan-hdr"><i data-lucide="sparkles"></i>Pré-tri de l'IA${a.nb_photos ? ` · ${a.nb_photos} capture${a.nb_photos > 1 ? 's' : ''}` : ''}</div>
+      <div class="rep-bilan-hdr"><i data-lucide="sparkles"></i>Pré-tri de l'IA${a.nb_photos ? ` · ${a.nb_photos} capture${a.nb_photos > 1 ? 's' : ''}` : ' · profil seulement'}</div>
       ${a.resume ? `<div class="rep-resume">${esc(a.resume)}</div>` : ''}
       <div class="rep-chiffres">
-        <div><b>${b.presentes}</b><span>visibles</span></div>
-        <div><b>${b.absentes}</b><span>absentes</span></div>
-        <div><b>${b.incertaines}</b><span>pas visibles</span></div>
+        <div><b>${b.presentes}</b><span>probables</span></div>
+        <div><b>${b.absentes}</b><span>peu probables</span></div>
+        <div><b>${b.incertaines}</b><span>à vérifier</span></div>
         <div><b>${b.nouvelles}</b><span>à ajouter</span></div>
       </div>
       ${b.aTrier ? `<button class="btn-cta" data-action="reperage-trier"><i data-lucide="layers"></i>Trier ${b.aTrier} carte${b.aTrier > 1 ? 's' : ''}</button>`
@@ -2971,18 +2972,19 @@ function reperageHtml() {
   <div class="scr-reperage">
     ${entete('Repérage Google Maps', `${esc(d.name)}${d.address ? ' · ' + esc(d.address) : ''}`)}
     <div class="rep-body">
-      <p class="imm-hint">Avant la visite : prenez des captures d'écran de Street View (façades, entrées, stationnement) et de la vue satellite (toiture, cour, piscine). L'IA s'en sert pour pré-trier la liste ; vous tranchez ensuite, carte par carte.</p>
+      <p class="imm-hint">Avant la visite, l'IA trie toute la liste comme un ingénieur : selon le gabarit du syndicat (unités, étages, année, fiche d'immeuble) et ce que les captures laissent deviner — 2 étages, pas d'ascenseur ; petit immeuble, pas de piscine ; toit en pente, pas de membrane. Les captures (Street View, vue satellite) sont facultatives mais affinent le tri. Vous tranchez ensuite, carte par carte.</p>
+      <div class="rep-profil">${esc([d.units ? d.units + ' unités' : 'unités ?', d.floors ? d.floors + ' étages' : 'étages ?', d.built_year ? 'construit ' + d.built_year : null].filter(Boolean).join(' · '))}${batimentFilled() ? ` · ${batimentFilled()} réponse${batimentFilled() > 1 ? 's' : ''} de la fiche d'immeuble` : ''}</div>
       <a class="btn-outline rep-maps" href="${esc(lienGoogleMaps(d))}" target="_blank" rel="noopener"><i data-lucide="map"></i>Ouvrir l'adresse dans Google Maps</a>
 
-      <div class="section-lbl" style="margin-top:22px">Captures (${R.photos.length}/${R.max})</div>
+      <div class="section-lbl" style="margin-top:22px">Captures Google Maps — facultatives (${R.photos.length}/${R.max})</div>
       <div class="rep-photos">
         ${photosHtml}
         ${plein ? '' : `<button class="rep-ajout" data-action="reperage-ajout" ${R.envoi ? 'disabled' : ''}><i data-lucide="${R.envoi ? 'loader-2' : 'image-plus'}" class="${R.envoi ? 'spin' : ''}"></i><span>${R.envoi ? 'Envoi…' : 'Ajouter'}</span></button>`}
       </div>
       <input type="file" accept="image/*" multiple id="reperageInput" data-role="reperage-input" style="display:none">
 
-      <button class="btn-cta" data-action="reperage-analyser" ${R.analyseEnCours || !R.photos.length || R.envoi ? 'disabled' : ''} style="margin-top:18px">
-        <i data-lucide="${R.analyseEnCours ? 'loader-2' : 'sparkles'}" class="${R.analyseEnCours ? 'spin' : ''}"></i>${R.analyseEnCours ? 'Analyse des captures…' : (a ? 'Refaire le pré-tri' : "Pré-trier avec l'IA")}
+      <button class="btn-cta" data-action="reperage-analyser" ${R.analyseEnCours || R.envoi ? 'disabled' : ''} style="margin-top:18px">
+        <i data-lucide="${R.analyseEnCours ? 'loader-2' : 'sparkles'}" class="${R.analyseEnCours ? 'spin' : ''}"></i>${R.analyseEnCours ? 'Tri de la liste en cours… (jusqu’à 2 min)' : (a ? 'Refaire le pré-tri' : `Pré-trier les ${state.components.length + state.inactifs.length} composantes`)}
       </button>
       ${bilanHtml}
     </div>

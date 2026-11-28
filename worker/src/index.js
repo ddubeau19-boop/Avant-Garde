@@ -49458,12 +49458,12 @@ dossiers.delete("/:id/photos-a-classer/:pid", async (c) => {
 });
 // ── Repérage Google Maps, avant la visite ────────────────────────────────────
 // L'ingénieur dépose des captures de Street View et de la vue satellite de
-// l'adresse. L'IA les regarde avec toute la liste de composantes (actives et
-// désactivées) et propose un pré-tri : présente, absente ou incertaine, plus
-// les éléments visibles qui manquent à la liste. Rien ne change sans le tri
+// l'adresse (facultatives). L'IA combine ces indices avec le profil du
+// syndicat (unités, étages, année, fiche d'immeuble) et juge toute la liste
+// (actives et désactivées) : probable, peu probable ou à vérifier, plus ce qui
+// manque à la liste. Rien ne change sans le tri
 // de l'ingénieur, une carte à la fois : garder ou retirer.
 const MAX_PHOTOS_REPERAGE = 8;
-const VERDICTS_REPERAGE = ["present", "absent", "incertain"];
 function lireReperage(dossier) {
   try {
     const r = JSON.parse(dossier.reperage || "null");
@@ -49474,30 +49474,76 @@ async function vueReperage(db, dossier) {
   const photos2 = (await db.prepare("SELECT id, nom_fichier, created_at FROM reperage_photos WHERE dossier_id = ?1 ORDER BY created_at ASC").bind(dossier.id).all()).results;
   return { photos: photos2, max_photos: MAX_PHOTOS_REPERAGE, analyse: lireReperage(dossier) };
 }
+// Réponses de la fiche d'immeuble utiles au pré-tri, en clair pour l'IA.
+const LIBELLES_CARACS_REPERAGE = {
+  annee_construction: "Année de construction", date_conversion: "Converti en copropriété en",
+  nb_stationnements_int: "Espaces de stationnement intérieurs", gicleurs: "Système de gicleurs",
+  gicleurs_ou: "Gicleurs — où", unites_gicleurs: "Unités protégées par gicleurs",
+  nb_ascenseurs: "Systèmes d'ascenseur", generatrice: "Génératrice", generatrice_carburant: "Carburant de la génératrice",
+  piscine_interieure: "Piscine intérieure", piscine_exterieure: "Piscine extérieure",
+  nb_terrasses_toiture: "Terrasses au niveau toiture", acces_toiture: "Accès sécuritaire à la toiture",
+  balcons_privatifs: "Balcons privatifs", fenetres_privatives: "Fenêtres privatives"
+};
+function profilReperage(dossier) {
+  const lignes = [];
+  const adresse = [dossier.address, dossier.city].filter(Boolean).join(", ");
+  if (adresse) lignes.push(`Adresse : ${adresse}`);
+  lignes.push(dossier.units ? `${dossier.units} unités` : "Nombre d'unités inconnu");
+  lignes.push(dossier.floors ? `${dossier.floors} étages` : "Nombre d'étages inconnu");
+  if (dossier.built_year) lignes.push(`Construit en ${dossier.built_year}`);
+  const caracs = objetJson(dossier.batiment_info)?.caracteristiques ?? {};
+  for (const [cle, libelle] of Object.entries(LIBELLES_CARACS_REPERAGE)) {
+    const v = caracs[cle];
+    if (v == null || String(v).trim() === "") continue;
+    lignes.push(`${libelle} : ${v === "nd" ? "non disponible" : v}`);
+  }
+  return lignes.map((l) => `- ${l}`).join("\n");
+}
+// Pré-tri de toute la liste par l'IA, avec la vision d'ensemble d'un
+// ingénieur : gabarit et caractéristiques connues du syndicat, plus ce que les
+// captures Google Maps laissent deviner (étages, taille, type de toit,
+// stationnement…). Les captures sont des indices généraux, pas un relevé :
+// une composante qu'on ne voit pas n'est pas absente pour autant ; ce qui
+// compte, c'est la probabilité qu'elle existe dans un immeuble de ce genre.
+// Verdicts stockés : present = probable, absent = peu probable, incertain = à vérifier.
 async function analyserReperage(apiKey, { images, dossier, composantes }) {
   const liste = composantes.map((cmp, i) =>
-    `${i + 1}. ${cmp.name} — ${CATEGORIES[cmp.cat]?.label ?? cmp.cat}${cmp.actif === 0 ? " — actuellement désactivée (jugée peu probable)" : ""}`
+    `${i + 1}. ${cmp.name} [${CATEGORIES[cmp.cat]?.label ?? cmp.cat}]${cmp.actif === 0 ? " (désactivée pour l'instant)" : ""}`
   ).join("\n");
   const cles = Object.keys(CATEGORIES).join(", ");
-  const adresse = [dossier.address, dossier.city].filter(Boolean).join(", ");
   const content = [
     ...images.map((im) => ({ type: "image", source: { type: "base64", media_type: im.mediaType, data: im.base64 } })),
     {
       type: "text",
-      text: `Ces ${images.length} image${images.length > 1 ? "s sont des captures" : " est une capture"} de Google Maps (Street View ou vue satellite) d'un immeuble en copropriété${adresse ? ` situé au ${adresse}` : ""}${dossier.units ? `, ${dossier.units} unités` : ""}${dossier.floors ? `, ${dossier.floors} étages` : ""}. Elles servent à préparer la visite d'une étude de fonds de prévoyance.
-Voici la liste des composantes prévues pour la visite :
+      text: `Tu es ingénieur en bâtiment spécialisé dans les études de fonds de prévoyance pour syndicats de copropriété au Québec. Tu prépares la visite d'un immeuble en triant la liste maison de composantes.
+
+Ce qu'on sait du syndicat :
+${profilReperage(dossier)}
+${images.length ? `
+Les ${images.length} image${images.length > 1 ? "s" : ""} ci-dessus ${images.length > 1 ? "sont des captures" : "est une capture"} de Google Maps (Street View ou vue satellite). Ce sont des indices GÉNÉRAUX sur l'immeuble : nombre d'étages, taille et emprise au sol, type de construction et de revêtement, toit plat ou en pente, stationnement extérieur ou entrée de garage, cour, piscine, balcons, etc. Ne te limite pas à ce qui est visible : sers-toi-en pour comprendre le gabarit.` : `
+Aucune capture : raisonne à partir du profil seulement.`}
+
+Étape 1 — Décris le gabarit de l'immeuble en deux ou trois phrases (taille, étages, type, éléments marquants), en combinant le profil et les images. Si les images contredisent le profil (ex. on compte 3 étages au lieu de 6), dis-le.
+
+Étape 2 — Pour CHAQUE composante de la liste, juge la probabilité qu'elle existe dans CET immeuble, comme le ferait un ingénieur d'expérience :
+- "P" probable : on s'attend à la trouver (ex. revêtement de toiture, portes, fenêtres) ;
+- "F" peu probable : le gabarit la rend improbable (ex. 2 étages → pas d'ascenseur ni de génératrice ; petit immeuble → pas de piscine, de chute à déchets ni de stationnement étagé ; toit en pente visible → pas de membrane de toit plat ; aucune entrée de garage → pas de stationnement intérieur ; moins de 5 étages → pas d'inspection des façades Loi 122) ;
+- "I" à vérifier : impossible à juger sans visite.
+Une réponse de la fiche d'immeuble (ex. « Systèmes d'ascenseur : 0 », « Piscine extérieure : oui ») l'emporte sur tout le reste. Pour les variantes de matériau (ex. revêtement de brique, de vinyle, de fibrociment), choisis celles que les images ou l'époque rendent probables.
+
+Étape 3 — Nomme jusqu'à 6 éléments importants pour ce syndicat qui manquent à la liste.
+
+Liste des composantes :
 ${liste}
 
-Pour chaque composante, dis si les images montrent qu'elle est présente, absente, ou si on ne peut pas le savoir d'ici (incertain : c'est le cas normal pour tout ce qui est intérieur ou caché). Puis nomme jusqu'à 8 éléments importants clairement visibles qui manquent à la liste.
-Réponds UNIQUEMENT avec un objet JSON :
-{"resume": "ce que montrent les images, en deux phrases au plus",
- "composantes": [{"n": numéro, "verdict": "present" | "absent" | "incertain", "confiance": entier de 0 à 100, "raison": "ce qui le montre, en douze mots au plus"}],
- "nouvelles": [{"name": "nom de la composante", "cat": une de ${cles}, "raison": "où on la voit, en douze mots au plus"}]}
-
-Sois prudent : « absent » seulement si l'image montre clairement l'endroit où l'élément serait et qu'il n'y est pas (ex. aucune piscine dans la cour vue du ciel). Une vue de rue ne montre ni la toiture plate, ni l'arrière, ni l'intérieur.`
+Réponds UNIQUEMENT avec un objet JSON, sans texte autour, une entrée par composante :
+{"resume": "gabarit de l'immeuble (étape 1)",
+ "composantes": [{"n": numéro, "v": "P" | "F" | "I", "c": confiance de 0 à 100, "r": "raison, huit mots au plus"}],
+ "nouvelles": [{"name": "nom de la composante", "cat": une de ${cles}, "raison": "pourquoi, douze mots au plus"}]}`
     }
   ];
-  const texte = await callClaude(apiKey, { content, maxTokens: 8000, thinking: { type: "disabled" } });
+  // Une entrée par composante (160 et plus) : le budget de sortie doit suivre.
+  const texte = await callClaude(apiKey, { content, maxTokens: 16000, thinking: { type: "disabled" } });
   const r = extractJson(texte);
   const vus = new Set();
   const propositions = [];
@@ -49505,12 +49551,13 @@ Sois prudent : « absent » seulement si l'image montre clairement l'endroit où
     const n = Number(p?.n);
     if (!Number.isInteger(n) || n < 1 || n > composantes.length || vus.has(n)) continue;
     vus.add(n);
-    const verdict = VERDICTS_REPERAGE.includes(p.verdict) ? p.verdict : "incertain";
+    const code = String(p.v ?? p.verdict ?? "").toUpperCase();
+    const verdict = code === "P" || code === "PRESENT" ? "present" : code === "F" || code === "ABSENT" ? "absent" : "incertain";
     propositions.push({
       component_id: composantes[n - 1].id,
       verdict,
-      confiance: Math.max(0, Math.min(100, Math.round(Number(p.confiance) || 0))),
-      raison: String(p.raison ?? "").slice(0, 200) || null
+      confiance: Math.max(0, Math.min(100, Math.round(Number(p.c ?? p.confiance) || 0))),
+      raison: String(p.r ?? p.raison ?? "").slice(0, 200) || null
     });
   }
   const noms = new Set(composantes.map((cmp) => cleTexte(cmp.name)));
@@ -49520,7 +49567,7 @@ Sois prudent : « absent » seulement si l'image montre clairement l'endroit où
     if (!name || noms.has(cleTexte(name))) continue;
     noms.add(cleTexte(name));
     nouvelles.push({ cle: `n${nouvelles.length + 1}`, name, cat: CATEGORIES[x.cat] ? x.cat : "equipements", raison: String(x.raison ?? "").slice(0, 200) || null });
-    if (nouvelles.length >= 8) break;
+    if (nouvelles.length >= 6) break;
   }
   return { resume: String(r.resume ?? "").slice(0, 600) || null, propositions, nouvelles };
 }
@@ -49577,7 +49624,6 @@ dossiers.post("/:id/reperage/analyser", async (c) => {
   const { user, dossier } = await getOwnedDossier(c, c.req.param("id"));
   if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
   const rows = (await c.env.DB.prepare("SELECT * FROM reperage_photos WHERE dossier_id = ?1 ORDER BY created_at ASC LIMIT ?2").bind(dossier.id, MAX_PHOTOS_REPERAGE).all()).results;
-  if (!rows.length) return c.json({ error: "ajoutez au moins une capture Google Maps" }, 400);
   if (!c.env.ANTHROPIC_API_KEY) return c.json({ error: "analyse IA indisponible : aucune clé API configurée" }, 503);
   const composantes = (await c.env.DB.prepare("SELECT id, name, cat, actif FROM components WHERE dossier_id = ?1 ORDER BY sort_order ASC, created_at ASC").bind(dossier.id).all()).results;
   if (!composantes.length) return c.json({ error: "aucune composante au dossier" }, 400);
@@ -49587,7 +49633,6 @@ dossiers.post("/:id/reperage/analyser", async (c) => {
     if (!obj) continue;
     images.push({ base64: arrayBufferToBase64(await obj.arrayBuffer()), mediaType: obj.httpMetadata?.contentType ?? "image/jpeg" });
   }
-  if (!images.length) return c.json({ error: "captures introuvables" }, 400);
   let r;
   try {
     r = await analyserReperage(c.env.ANTHROPIC_API_KEY, { images, dossier, composantes });

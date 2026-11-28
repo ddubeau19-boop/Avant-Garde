@@ -695,3 +695,4 @@ input, textarea { font-family: var(--font-body); }
 .rafale-autres { display: flex; flex-wrap: wrap; gap: 6px; }
 .rafale-synth { border-color: var(--ink); }
 .rafale-synth .coverage-hdr .row i { color: var(--ink); }
+.rep-profil { font-family: var(--font-mono); font-size: 11px; color: var(--ink-600); background: var(--ink-050); border-radius: 8px; padding: 8px 10px; margin: -4px 0 4px; }
