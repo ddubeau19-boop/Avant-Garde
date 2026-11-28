@@ -3840,6 +3840,9 @@ const COLONNES_AJOUTEES = [
   // Empreinte des faits qui ont produit un texte généré : même empreinte, même
   // texte, sans rappeler le modèle (révision et rapport Word).
   ["redactions", "signature", "TEXT"],
+  // Défauts que les photos semblent montrer alors que la cote dit « Bon » ou
+  // qu'aucun constat n'est saisi : JSON [texte]. Resservis avec le texte généré.
+  ["redactions", "alertes", "TEXT"],
   ["companies", "theme", "TEXT"],
   ["companies", "mise_en_page", "TEXT"],
   ["companies", "bibliotheque", "TEXT"],
@@ -5557,6 +5560,7 @@ const ENTRETIEN_PAR_NOM = [
   { re: /acier\s+galvanis|zingu/i, blocs: ["acierGalvanise"] },
   { re: /parement[^.]{0,20}bois|clin[^.]{0,20}bois/i, blocs: ["parementBois"] },
   { re: /bois\s+trait/i, blocs: ["boisTraite"] },
+  { re: /(?:bacs?|jardini[èe]res?)\b[^.]{0,40}\bbois\b|\bbois\b[^.]{0,40}(?:bacs?|jardini[èe]res?)\b/i, blocs: ["boisTraite", "amenagement"] },
   { re: /enduit\s+acrylique|\bSIFE\b/i, blocs: ["enduitAcrylique", "parement"] },
   { re: /ma[çc]onnerie|brique|scellant[s]?\s+de\s+rencontre|linteau/i, blocs: ["maconnerie"] },
   { re: /vide[s]?\s+sous\s+toit|entretoit|comble/i, blocs: ["videsSousToit"] },
@@ -5744,6 +5748,16 @@ function ligneDureeVie(component, dossier) {
   // Un remplacement complet échu garde, lui, son année (« Ex. : 2018 » au § 3.0).
   const premiereAnnee = (/* @__PURE__ */ new Date()).getFullYear() + 1;
   if (allocation && annee != null && annee < premiereAnnee) annee = premiereAnnee;
+  // Sans année de dernier remplacement, la référence est l'année de construction
+  // de l'immeuble : sur un bâtiment de 1820, « 1820 + 25 » donnait 1845 au
+  // tableau. Une échéance déduite ainsi n'a aucun sens historique ; elle est
+  // ramenée à la première année de l'horizon. Une année relevée (plaque, carnet,
+  // administration) garde, elle, son échéance dépassée.
+  let reporte = false;
+  if (!allocation && anneeInstall == null && annee != null && annee < premiereAnnee) {
+    annee = premiereAnnee;
+    reporte = true;
+  }
   return {
     allocation,
     reglementaire,
@@ -5751,6 +5765,7 @@ function ligneDureeVie(component, dossier) {
     anneeInstall,
     anneeReference,
     annee,
+    reporte,
     cout: component?.replacement_cost ?? null,
     libelleMontant: reglementaire?.libelle ?? (allocation ? "Allocation" : "Coût")
   };
@@ -5785,7 +5800,9 @@ function texteDureeVie(component, ligne) {
   } else if (ligne.allocation) {
     parties.push(`Ne nécessitant aucun remplacement complet, le calcul planifie des réparations ponctuelles par cycle de ${ligne.duree} ans.`);
   }
-  if (ligne.anneeInstall == null && ligne.anneeReference != null) {
+  if (ligne.reporte) {
+    parties.push(`Aucune information n'a permis de placer le dernier remplacement de ces éléments. La durée de vie comptée depuis la construction de l'immeuble étant dépassée, le calcul planifie ce remplacement en ${ligne.annee}.`);
+  } else if (ligne.anneeInstall == null && ligne.anneeReference != null) {
     parties.push(`Aucune information n'a permis de placer le dernier remplacement de ces éléments (considéré ${ligne.anneeReference} au calcul).`);
   } else if (ligne.anneeInstall == null) {
     parties.push("Aucune information obtenue ne pouvait identifier le dernier remplacement. L'année de calcul reste à confirmer auprès de l'administration.");
@@ -5846,9 +5863,9 @@ function phraseLimite(component) {
 }
 // Appréciation et suivi : formulations du rapport approuvé 26-101 PGA. Les
 // défauts eux-mêmes sont listés dans ATTENTION SPÉCIALE, sans renvoi ici.
-function phraseAppreciation(component) {
+function phraseAppreciation(component, opts = {}) {
   const cote = coteRapport(component?.rating);
-  const aConstats = !!String(component?.observation ?? "").trim();
+  const aConstats = !!String(component?.observation ?? "").trim() || !!opts.defautsVisibles;
   if (cote === "Bon") {
     return aConstats
       ? "Dans l'ensemble, l'état observé est bon."
@@ -5890,7 +5907,7 @@ function phraseAnneeEtSuivi(component, dossier) {
   }
   return assembler([fin(an.texte), SUIVI_PAR_COTE[cote] ?? null]);
 }
-function blocsEtat(component, dossier, description) {
+function blocsEtat(component, dossier, description, opts = {}) {
   const guide = guidePour(component);
   const projet = phraseFinale(component?.projet_ca);
   const information = guide.information ? INFORMATIONS_REGLEMENTAIRES[guide.information]?.(dossier) : null;
@@ -5899,7 +5916,7 @@ function blocsEtat(component, dossier, description) {
     description || descriptionDeterministe(component),
     phraseLimite(component),
     guide.portee.join(" "),
-    phraseAppreciation(component),
+    phraseAppreciation(component, opts),
     LIMITE_RELEVE[component?.cat] ?? null,
     phraseAnneeEtSuivi(component, dossier),
     projet ? `Selon les informations obtenues, le conseil d'administration planifie ${projet.charAt(0).toLowerCase()}${projet.slice(1)}` : null
@@ -6037,11 +6054,30 @@ d'autres immeubles : en importer un détail serait une faute dans un rapport sig
 `;
 }
 
-async function etatDeLActif(component, dossier, apiKey, ligne, exemples) {
+async function etatDeLActif(component, dossier, apiKey, ligne, exemples, images = []) {
   const repli = etatDeterministe(component, dossier);
-  const sansDonnees = !String(component?.observation ?? "").trim() && component?.rating == null && !String(component?.variante ?? "").trim();
-  if (!apiKey || sansDonnees) return { texte: repli, source: "gabarit" };
+  const avecPhotos = Array.isArray(images) && images.length > 0;
+  const sansDonnees = !avecPhotos && !String(component?.observation ?? "").trim() && component?.rating == null && !String(component?.variante ?? "").trim();
+  if (!apiKey || sansDonnees) return { texte: repli, source: "gabarit", alertes: [] };
   const guide = guidePour(component);
+  const consignePhotos = avecPhotos ? `
+LES PHOTOS : ${images.length} photo(s) de CET élément, prises lors de la visite, sont jointes.
+Ce sont tes premières sources pour la description matérielle. Regarde-les avant d'écrire :
+- Décris ce que tu VOIS réellement : type d'ouvrage (ex. : bacs de plantation, plates-bandes,
+  gazon, haie, muret), matériau apparent (bois, béton, pierre, métal…), localisation visible
+  (le long du trottoir, en façade, en cour arrière…), éléments connexes visibles.
+- N'écris JAMAIS une description générique de la catégorie qui contredit les photos : pas de
+  « surfaces engazonnées », « massifs », « pentes », « puisards » ou « bordures » s'ils
+  n'apparaissent pas sur les photos ni dans les faits.
+- N'écris jamais que le relevé « ne précise pas le matériau » si le matériau est visible.
+- Modalise ce qui se déduit de l'image (« semble », « de type », « apparent »).
+- Les défauts visibles ne vont PAS dans la description : liste-les à part (voir le format).
+` : "";
+  const formatReponse = avecPhotos ? `
+FORMAT DE RÉPONSE — UNIQUEMENT un objet JSON :
+{"description": "les 1 à 3 phrases de description",
+ "defauts_visibles": ["défaut visible sur les photos, en quelques mots (ex. : « planches de bois fendillées et grisées à la base des bacs »)" ; [] si aucun défaut n'est visible]}` : `
+Réponds uniquement par la description.`;
   const prompt = `Tu rédiges le PREMIER BLOC — la description — de la sous-section « ÉTAT DE L'ACTIF »
 d'une fiche d'élément du Plan de gestion de l'actif de Condo Stratégis, firme québécoise en
 science du bâtiment. Les autres blocs (limite d'observation, portée du calcul, appréciation
@@ -6051,16 +6087,17 @@ le gabarit : ne les écris pas.
 ${JARGON_STYLE_GUIDE}
 
 CE QUE TU ÉCRIS : 1 à 3 phrases qui décrivent l'élément tel qu'il est dans CET immeuble —
-matériau, système, localisation, éléments connexes — à partir des faits ci-dessous.
+matériau, système, localisation, éléments connexes — à partir des faits ci-dessous${avecPhotos ? " et des photos jointes" : ""}.
 ${guide.points ? `Points à décrire pour ce type d'élément : ${guide.points}` : ""}
-
+${consignePhotos}
 CE QUE TU N'ÉCRIS PAS : aucune appréciation d'état (bon, passable, mauvais), aucune année,
 aucun défaut, aucune cause, aucun délai, aucun coût, aucune recommandation. Les défauts vont
 dans ATTENTION SPÉCIALE, écrite ailleurs.
 
 RÈGLES ABSOLUES :
-- N'invente AUCUN matériau, dimension ni quantité qui ne soit dans les faits. Si les faits ne
-  précisent pas le matériau, décris l'élément par sa fonction et sa localisation seulement.
+- N'invente AUCUN matériau, dimension ni quantité qui ne soit dans les faits${avecPhotos ? " ou visible sur les photos" : ""}. Si ni les
+  faits${avecPhotos ? " ni les photos" : ""} ne montrent le matériau, décris l'élément par sa fonction et sa localisation seulement.
+- Aucune mesure, superficie ni quantité estimée à partir d'une photo.
 - Voix « nous » de firme, modalisation (semble, selon les informations obtenues).
 - Français du Québec. Aucun titre, aucune puce, aucun gras.
 - N'écris aucune note de rédaction interne, aucune mention d'un autre dossier, aucun « ??? ».
@@ -6068,16 +6105,83 @@ RÈGLES ABSOLUES :
 ${blocExemples(exemples)}${exemples && exemples.length ? "Dans ces exemples, ne prends modèle que sur la description matérielle du début.\n" : ""}
 FAITS DU RELEVÉ :
 ${faitsElement(component, dossier, ligne)}
-
-Réponds uniquement par la description.`;
+${formatReponse}`;
+  const content = avecPhotos
+    ? [
+        ...images.map((img) => ({ type: "image", source: { type: "base64", media_type: img.mediaType, data: img.base64 } })),
+        { type: "text", text: prompt }
+      ]
+    : prompt;
   try {
-    const brut = await callClaude(apiKey, { content: prompt, maxTokens: 400 });
-    const description = sansNotesInternes(brut);
-    if (description.length < 20) return { texte: repli, source: "gabarit" };
-    return { texte: blocsEtat(component, dossier, description), source: exemples && exemples.length ? "ia+banque" : "ia" };
+    const brut = await callClaude(apiKey, { content, maxTokens: avecPhotos ? 700 : 400 });
+    let description = brut;
+    let defauts = [];
+    if (avecPhotos) {
+      try {
+        const obj = extractJson(brut);
+        if (obj && typeof obj.description === "string") description = obj.description;
+        if (Array.isArray(obj?.defauts_visibles)) defauts = obj.defauts_visibles.map((d) => sansNotesInternes(String(d ?? ""))).filter(Boolean).slice(0, 6);
+      } catch {
+        // Réponse hors format : le texte brut sert de description.
+      }
+    }
+    description = sansNotesInternes(description);
+    if (description.length < 20) return { texte: repli, source: "gabarit", alertes: [] };
+    const alertes = alertesPhotos(component, defauts);
+    return {
+      texte: blocsEtat(component, dossier, description, { defautsVisibles: alertes.length > 0 }),
+      source: exemples && exemples.length ? "ia+banque" : "ia",
+      alertes
+    };
   } catch {
-    return { texte: repli, source: "gabarit" };
+    return { texte: repli, source: "gabarit", alertes: [] };
   }
+}
+// Les photos montrent un défaut que les données ne reflètent pas (cote 1-2 ou
+// aucune cote, et aucun constat saisi) : la fiche est signalée à l'ingénieur au
+// lieu d'imprimer « aucune déficience n'a été notée » sous une photo de défaut.
+function alertesPhotos(component, defauts) {
+  if (!Array.isArray(defauts) || defauts.length === 0) return [];
+  const rating = Number(component?.rating);
+  const coteFavorable = component?.rating == null || rating <= 2;
+  const sansConstat = !String(component?.observation ?? "").trim();
+  if (!coteFavorable || !sansConstat) return [];
+  return defauts;
+}
+// Les photos que la fiche du rapport imprime : celles choisies (étoile), sinon
+// les 4 premières — exactement ce que le lecteur verra à côté du texte.
+const PHOTOS_REDACTION_MAX = 4;
+// Une image de plus de ~3,7 Mo dépasse 5 Mo une fois en base64, la limite de
+// l'API : elle est écartée plutôt que de faire échouer toute la rédaction.
+const PHOTO_REDACTION_OCTETS_MAX = 3.7 * 1024 * 1024;
+async function photosDeLaFiche(db, componentId) {
+  if (!db || !componentId) return [];
+  try {
+    const r = await db.prepare(
+      `SELECT id, r2_key FROM photos WHERE component_id = ?1 ORDER BY (au_rapport = 1) DESC, created_at ASC LIMIT ${PHOTOS_REDACTION_MAX}`
+    ).bind(componentId).all();
+    return r.results ?? [];
+  } catch {
+    return [];
+  }
+}
+async function imagesDeLaFiche(bucket, photos) {
+  if (!bucket || !Array.isArray(photos) || photos.length === 0) return [];
+  const images = [];
+  for (const photo of photos) {
+    try {
+      const obj = await bucket.get(photo.r2_key);
+      if (!obj) continue;
+      const buf = await obj.arrayBuffer();
+      if (buf.byteLength > PHOTO_REDACTION_OCTETS_MAX) continue;
+      const mediaType = obj.httpMetadata?.contentType ?? "image/jpeg";
+      if (!/^image\/(jpeg|png|gif|webp)$/.test(mediaType)) continue;
+      images.push({ base64: arrayBufferToBase64(buf), mediaType });
+    } catch {
+      // Une photo illisible n'empêche pas de rédiger avec les autres.
+    }
+  }
+  return images;
 }
 // ----------------------------------------------------------------------------
 // ATTENTION SPÉCIALE — substantielle uniquement lorsque c'est justifié.
@@ -6220,25 +6324,38 @@ function nettoyerTextesSections(brut) {
 }
 // Empreinte des faits que le modèle reçoit : tant qu'elle ne change pas, le
 // texte déjà généré reste juste et resservi tel quel.
-function signatureFaits(component, dossier) {
-  const texte = faitsElement(component, dossier, ligneDureeVie(component, dossier));
+function signatureFaits(component, dossier, photoIds = []) {
+  const photos = photoIds.length ? `\nPhotos : ${photoIds.join(",")}` : "";
+  const texte = faitsElement(component, dossier, ligneDureeVie(component, dossier)) + photos;
   let h = 0x811c9dc5;
   for (let i = 0; i < texte.length; i++) { h ^= texte.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
   return `${texte.length.toString(36)}-${h.toString(36)}`;
 }
 // Une fiche, en reprenant le texte validé, sinon le dernier texte généré pour
 // les mêmes faits ; un nouveau texte généré est gardé pour la fois suivante.
-async function redigerFiche(db, component, dossier, apiKey, { exemples = [], texteRetenu, companyId, generes } = {}) {
+async function redigerFiche(db, component, dossier, apiKey, { exemples = [], texteRetenu, companyId, generes, photosBucket, forcer = false } = {}) {
   if (texteRetenu) return { fiche: await genFicheElement(component, dossier, apiKey, { texteRetenu }), redactionId: null };
-  const signature = signatureFaits(component, dossier);
-  let deja = generes ? generes.get(`${component.id}|${signature}`) ?? null : null;
-  if (!generes && db) {
-    deja = await db.prepare(
-      "SELECT id, texte_genere FROM redactions WHERE component_id = ?1 AND signature = ?2 AND texte_genere IS NOT NULL ORDER BY created_at DESC LIMIT 1"
-    ).bind(component.id, signature).first().catch(() => null);
+  const photos = await photosDeLaFiche(db, component.id);
+  const signature = signatureFaits(component, dossier, photos.map((p) => p.id));
+  // « Régénérer » demande un nouveau texte : resservir celui en cache pour les
+  // mêmes faits rendait le bouton sans effet.
+  let deja = null;
+  if (!forcer) {
+    deja = generes ? generes.get(`${component.id}|${signature}`) ?? null : null;
+    if (!generes && db) {
+      deja = await db.prepare(
+        "SELECT id, texte_genere, alertes FROM redactions WHERE component_id = ?1 AND signature = ?2 AND texte_genere IS NOT NULL ORDER BY created_at DESC LIMIT 1"
+      ).bind(component.id, signature).first().catch(() => null);
+    }
   }
-  if (deja?.texte_genere) return { fiche: await genFicheElement(component, dossier, apiKey, { texteGenere: deja.texte_genere }), redactionId: deja.id };
-  const fiche = await genFicheElement(component, dossier, apiKey, { exemples });
+  if (deja?.texte_genere) {
+    return {
+      fiche: await genFicheElement(component, dossier, apiKey, { texteGenere: deja.texte_genere, alertes: lireAlertes(deja.alertes) }),
+      redactionId: deja.id
+    };
+  }
+  const images = await imagesDeLaFiche(photosBucket, photos);
+  const fiche = await genFicheElement(component, dossier, apiKey, { exemples, images });
   const etat = fiche.sections.find((x) => x.cle === "etat");
   let redactionId = null;
   if (db && etat && companyId) {
@@ -6247,27 +6364,36 @@ async function redigerFiche(db, component, dossier, apiKey, { exemples = [], tex
     redactionId = newId("red");
     try {
       await db.prepare(
-        `INSERT INTO redactions (id, company_id, dossier_id, component_id, cat, uniformat_code, name, rating, observation, texte_genere, signature)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+        `INSERT INTO redactions (id, company_id, dossier_id, component_id, cat, uniformat_code, name, rating, observation, texte_genere, signature, alertes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`
       ).bind(
         redactionId, companyId, component.dossier_id, component.id,
         component.cat ?? null, component.uniformat_code ?? null, component.name ?? null,
         component.rating ?? null, component.observation ?? null, etat.texte,
-        String(fiche.source || "").startsWith("ia") ? signature : null
+        String(fiche.source || "").startsWith("ia") ? signature : null,
+        fiche.alertes?.length ? JSON.stringify(fiche.alertes) : null
       ).run();
     } catch {
       redactionId = null;
     }
   }
-  if (generes && String(fiche.source || "").startsWith("ia")) generes.set(`${component.id}|${signature}`, { id: redactionId, texte_genere: etat.texte });
+  if (generes && String(fiche.source || "").startsWith("ia")) generes.set(`${component.id}|${signature}`, { id: redactionId, texte_genere: etat.texte, alertes: fiche.alertes?.length ? JSON.stringify(fiche.alertes) : null });
   return { fiche, redactionId };
+}
+function lireAlertes(brut) {
+  try {
+    const liste = JSON.parse(brut || "[]");
+    return Array.isArray(liste) ? liste.filter((x) => typeof x === "string" && x.trim()) : [];
+  } catch {
+    return [];
+  }
 }
 async function textesGeneresPour(db, dossierId) {
   const m = new Map();
   if (!db || !dossierId) return m;
   try {
     const r = await db.prepare(
-      "SELECT id, component_id, signature, texte_genere FROM redactions WHERE dossier_id = ?1 AND signature IS NOT NULL AND texte_genere IS NOT NULL ORDER BY created_at ASC"
+      "SELECT id, component_id, signature, texte_genere, alertes FROM redactions WHERE dossier_id = ?1 AND signature IS NOT NULL AND texte_genere IS NOT NULL ORDER BY created_at ASC"
     ).bind(dossierId).all();
     for (const x of r.results ?? []) m.set(`${x.component_id}|${x.signature}`, x);
   } catch { /* colonne absente : rien à resservir */ }
@@ -6286,8 +6412,8 @@ async function genFicheElement(component, dossier, apiKey, opts = {}) {
   const genere = String(opts.texteGenere ?? "").trim();
   const etat = retenu
     ? { texte: retenu, source: "valide" }
-    : genere ? { texte: genere, source: "ia" }
-    : await etatDeLActif(component, dossier, apiKey, ligne, opts.exemples);
+    : genere ? { texte: genere, source: "ia", alertes: opts.alertes ?? [] }
+    : await etatDeLActif(component, dossier, apiKey, ligne, opts.exemples, opts.images);
   const attention = attentionSpeciale(component);
   const carnet = phraseCarnet(dossier, component);
   // Un texte repris (validé ou déjà généré) contient déjà la phrase du carnet.
@@ -6330,7 +6456,9 @@ async function genFicheElement(component, dossier, apiKey, opts = {}) {
         ...attention.elements ? { elements: attention.elements, cloture: attention.cloture } : {}
       }
     ],
-    source: etat.source
+    source: etat.source,
+    // Un texte validé fait foi : l'ingénieur a déjà tranché, plus rien à signaler.
+    alertes: retenu ? [] : etat.alertes ?? []
   };
 }
 async function enParallele(items, limite, fn) {
@@ -6549,10 +6677,13 @@ components.post("/:id/redaction", async (c) => {
 
   const banque = dejaValide ? [] : await banquePour(c.env.DB, user?.company_id);
   const exemples = dejaValide ? [] : exemplesPour(banque, component);
+  const corps = await c.req.json().catch(() => ({}));
   const { fiche, redactionId: rid } = await redigerFiche(c.env.DB, component, dossier, c.env.ANTHROPIC_API_KEY, {
     exemples,
     texteRetenu: dejaValide?.texte_retenu,
-    companyId: user?.company_id
+    companyId: user?.company_id,
+    photosBucket: c.env.PHOTOS,
+    forcer: corps?.regenerer === true
   });
   const redactionId = dejaValide?.id ?? rid;
 
@@ -26821,7 +26952,8 @@ async function generateReportDocx(ctx, opts = {}) {
     exemples: exemplesPour(banque, comp),
     texteRetenu: valides[comp.id],
     companyId: dossier.company_id,
-    generes
+    generes,
+    photosBucket: ctx.photosBucket
   })).fiche);
   const parId = new Map(components2.map((c, i) => [c.id, fiches[i]]));
   const observation = [heading("4.0 Observation des éléments")];
@@ -49892,6 +50024,7 @@ async function buildReportContext(c, opts = {}) {
     banque: await banquePour(c.env.DB, dossier.company_id),
     textesValides: await textesValidesPour(c.env.DB, dossier.id),
     textesGeneres: await textesGeneresPour(c.env.DB, dossier.id),
+    photosBucket: c.env.PHOTOS,
     db: c.env.DB,
     engineerName: user?.name ?? company?.name ?? "",
     signataire: user ?? null,

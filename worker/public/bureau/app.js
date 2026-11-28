@@ -1643,10 +1643,12 @@ async function loadRedactionForCurrent(opts) {
   render();
   const requestedId = comp.id;
   try {
+    // « Régénérer » demande explicitement un nouveau texte : sans ce drapeau, le
+    // serveur ressert le texte déjà produit pour les mêmes faits.
     const res = await apiRaw(`/api/components/${comp.id}/redaction`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify(opts.regenerer ? { regenerer: true } : {}),
     });
     let data = null;
     try { data = await res.json(); } catch (e) { data = null; }
@@ -4238,7 +4240,19 @@ function redactionBodyHtml() {
       <span>Texte produit par le serveur — le même que celui du rapport Word. Cliquez dans un paragraphe pour le corriger.</span>
       <button class="rvia-regen" data-action="regen-redaction" title="Régénérer"><i data-lucide="refresh-cw" style="width:13px;height:13px"></i>Régénérer</button>
     </div>
+    ${alertesPhotosHtml(r.alertes)}
     ${sections.map(redactionSectionHtml).join('')}`;
+}
+
+// Défauts que les photos semblent montrer alors que la cote est favorable et
+// qu'aucun constat n'a été saisi : à trancher par l'ingénieur avant de confirmer.
+function alertesPhotosHtml(alertes) {
+  if (!Array.isArray(alertes) || alertes.length === 0) return '';
+  return `<div class="rvia-hint" style="background:#fff4e5;border:1px solid #f5b971;color:#7a4300;align-items:flex-start">
+      <i data-lucide="alert-triangle"></i>
+      <span><strong>Les photos semblent montrer :</strong> ${alertes.map(escapeHtml).join(' · ')}.<br>
+      La cote et les constats saisis n'en font pas mention : vérifiez la cote et, au besoin, ajoutez un constat ou une attention spéciale.</span>
+    </div>`;
 }
 
 function renderReviewIA() {
@@ -4775,7 +4789,7 @@ function initEvents() {
         loadRedactionForCurrent({ force: true });
         break;
       case 'regen-redaction':
-        loadRedactionForCurrent({ force: true });
+        loadRedactionForCurrent({ force: true, regenerer: true });
         break;
       case 'rv-prev':
         rvPrev();

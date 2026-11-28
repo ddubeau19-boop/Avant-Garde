@@ -284,7 +284,8 @@ CREATE TABLE redactions (
   valide         INTEGER NOT NULL DEFAULT 0,
   created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  signature      TEXT       -- empreinte des faits du texte généré : resservi tant qu'elle ne change pas
+  signature      TEXT,      -- empreinte des faits du texte généré : resservi tant qu'elle ne change pas
+  alertes        TEXT       -- JSON [texte] : défauts que les photos semblent montrer sous une cote favorable
 );
 
 CREATE INDEX idx_redactions_banque    ON redactions(company_id, valide, uniformat_code);
