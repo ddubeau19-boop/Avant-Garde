@@ -63,9 +63,10 @@ test("une autre firme ne voit ni ne trie rien", async () => {
   assert.equal((await api(`/api/components/${c1.id}`, { session: ingA })).json.actif, 1, 'rien changé');
 });
 
-test("le pré-tri demande au moins une capture, puis l'IA", async () => {
+test("le pré-tri se fait avec ou sans capture, mais demande l'IA", async () => {
   const id = await nouveauDossier();
-  assert.equal((await api(`/api/dossiers/${id}/reperage/analyser`, { methode: 'POST', session: ingA })).statut, 400);
+  const sans = await api(`/api/dossiers/${id}/reperage/analyser`, { methode: 'POST', session: ingA });
+  assert.equal(sans.statut, 503, 'sans capture, le profil du syndicat suffit : seule la clé API manque');
   await deposer(id, ingA);
   const r = await api(`/api/dossiers/${id}/reperage/analyser`, { methode: 'POST', session: ingA });
   assert.equal(r.statut, 503, 'sans clé API, refus explicite plutôt qu’un faux pré-tri');
