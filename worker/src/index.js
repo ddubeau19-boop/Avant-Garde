@@ -3879,7 +3879,9 @@ const COLONNES_AJOUTEES = [
   ["dossiers", "pdf_signe_r2", "TEXT"],
   ["dossiers", "pdf_signe_le", "TEXT"],
   ["dossiers", "pdf_signe_nom", "TEXT"],
-  ["dossiers", "rapport_publie_pdf_r2", "TEXT"]
+  ["dossiers", "rapport_publie_pdf_r2", "TEXT"],
+  // Repérage Google Maps avant la visite (JSON) : pré-tri de l'IA et tri de l'ingénieur.
+  ["dossiers", "reperage", "TEXT"]
 ];
 // Tables ajoutées après la mise en production, créées au premier appel.
 const TABLES_AJOUTEES = [
@@ -3898,6 +3900,14 @@ const TABLES_AJOUTEES = [
      created_by    TEXT,
      created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
      empreinte     TEXT)`,
+  // Captures Google Maps (Street View, vue satellite) déposées avant la visite.
+  `CREATE TABLE IF NOT EXISTS reperage_photos (
+     id          TEXT PRIMARY KEY,
+     dossier_id  TEXT NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+     r2_key      TEXT NOT NULL,
+     nom_fichier TEXT,
+     created_by  TEXT,
+     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))`,
   `CREATE TABLE IF NOT EXISTS jetons_compte (
      id         TEXT PRIMARY KEY,
      user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -48920,7 +48930,7 @@ async function fichierPhotoUtilise(db, r2Key) {
 // sont partagés, pas recopiés). Ni portail du syndicat, ni fiche client, ni
 // publication : une copie n'avise personne et n'apparaît pas au CRM.
 const COPIE_DOSSIER_SANS = new Set(["id", "dossier_no", "name", "created_by", "created_at", "updated_at", "published_at", "client_id",
-  "revision_de", "rappel_revision_le", "rapport_publie_r2", "publie_par", "pdf_signe_r2", "pdf_signe_le", "pdf_signe_nom", "rapport_publie_pdf_r2", "status"]);
+  "revision_de", "rappel_revision_le", "rapport_publie_r2", "publie_par", "pdf_signe_r2", "pdf_signe_le", "pdf_signe_nom", "rapport_publie_pdf_r2", "status", "reperage"]);
 function insertion(db, table, ligne) {
   const cols = Object.keys(ligne).filter((k) => ligne[k] !== undefined);
   return db.prepare(`INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map((_, i) => `?${i + 1}`).join(", ")})`).bind(...cols.map((k) => ligne[k] ?? null));
@@ -49258,6 +49268,214 @@ dossiers.delete("/:id/photos-a-classer/:pid", async (c) => {
   // fichier que si plus aucune photo ne s'en sert.
   if (!await fichierPhotoUtilise(c.env.DB, row.r2_key)) await c.env.PHOTOS.delete(row.r2_key);
   return c.json({ ok: true });
+});
+// ── Repérage Google Maps, avant la visite ────────────────────────────────────
+// L'ingénieur dépose des captures de Street View et de la vue satellite de
+// l'adresse. L'IA les regarde avec toute la liste de composantes (actives et
+// désactivées) et propose un pré-tri : présente, absente ou incertaine, plus
+// les éléments visibles qui manquent à la liste. Rien ne change sans le tri
+// de l'ingénieur, une carte à la fois : garder ou retirer.
+const MAX_PHOTOS_REPERAGE = 8;
+const VERDICTS_REPERAGE = ["present", "absent", "incertain"];
+function lireReperage(dossier) {
+  try {
+    const r = JSON.parse(dossier.reperage || "null");
+    return r && typeof r === "object" && !Array.isArray(r) ? r : null;
+  } catch { return null; }
+}
+async function vueReperage(db, dossier) {
+  const photos2 = (await db.prepare("SELECT id, nom_fichier, created_at FROM reperage_photos WHERE dossier_id = ?1 ORDER BY created_at ASC").bind(dossier.id).all()).results;
+  return { photos: photos2, max_photos: MAX_PHOTOS_REPERAGE, analyse: lireReperage(dossier) };
+}
+async function analyserReperage(apiKey, { images, dossier, composantes }) {
+  const liste = composantes.map((cmp, i) =>
+    `${i + 1}. ${cmp.name} — ${CATEGORIES[cmp.cat]?.label ?? cmp.cat}${cmp.actif === 0 ? " — actuellement désactivée (jugée peu probable)" : ""}`
+  ).join("\n");
+  const cles = Object.keys(CATEGORIES).join(", ");
+  const adresse = [dossier.address, dossier.city].filter(Boolean).join(", ");
+  const content = [
+    ...images.map((im) => ({ type: "image", source: { type: "base64", media_type: im.mediaType, data: im.base64 } })),
+    {
+      type: "text",
+      text: `Ces ${images.length} image${images.length > 1 ? "s sont des captures" : " est une capture"} de Google Maps (Street View ou vue satellite) d'un immeuble en copropriété${adresse ? ` situé au ${adresse}` : ""}${dossier.units ? `, ${dossier.units} unités` : ""}${dossier.floors ? `, ${dossier.floors} étages` : ""}. Elles servent à préparer la visite d'une étude de fonds de prévoyance.
+Voici la liste des composantes prévues pour la visite :
+${liste}
+
+Pour chaque composante, dis si les images montrent qu'elle est présente, absente, ou si on ne peut pas le savoir d'ici (incertain : c'est le cas normal pour tout ce qui est intérieur ou caché). Puis nomme jusqu'à 8 éléments importants clairement visibles qui manquent à la liste.
+Réponds UNIQUEMENT avec un objet JSON :
+{"resume": "ce que montrent les images, en deux phrases au plus",
+ "composantes": [{"n": numéro, "verdict": "present" | "absent" | "incertain", "confiance": entier de 0 à 100, "raison": "ce qui le montre, en douze mots au plus"}],
+ "nouvelles": [{"name": "nom de la composante", "cat": une de ${cles}, "raison": "où on la voit, en douze mots au plus"}]}
+
+Sois prudent : « absent » seulement si l'image montre clairement l'endroit où l'élément serait et qu'il n'y est pas (ex. aucune piscine dans la cour vue du ciel). Une vue de rue ne montre ni la toiture plate, ni l'arrière, ni l'intérieur.`
+    }
+  ];
+  const texte = await callClaude(apiKey, { content, maxTokens: 8000, thinking: { type: "disabled" } });
+  const r = extractJson(texte);
+  const vus = new Set();
+  const propositions = [];
+  for (const p of Array.isArray(r.composantes) ? r.composantes : []) {
+    const n = Number(p?.n);
+    if (!Number.isInteger(n) || n < 1 || n > composantes.length || vus.has(n)) continue;
+    vus.add(n);
+    const verdict = VERDICTS_REPERAGE.includes(p.verdict) ? p.verdict : "incertain";
+    propositions.push({
+      component_id: composantes[n - 1].id,
+      verdict,
+      confiance: Math.max(0, Math.min(100, Math.round(Number(p.confiance) || 0))),
+      raison: String(p.raison ?? "").slice(0, 200) || null
+    });
+  }
+  const noms = new Set(composantes.map((cmp) => cleTexte(cmp.name)));
+  const nouvelles = [];
+  for (const x of Array.isArray(r.nouvelles) ? r.nouvelles : []) {
+    const name = String(x?.name ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+    if (!name || noms.has(cleTexte(name))) continue;
+    noms.add(cleTexte(name));
+    nouvelles.push({ cle: `n${nouvelles.length + 1}`, name, cat: CATEGORIES[x.cat] ? x.cat : "equipements", raison: String(x.raison ?? "").slice(0, 200) || null });
+    if (nouvelles.length >= 8) break;
+  }
+  return { resume: String(r.resume ?? "").slice(0, 600) || null, propositions, nouvelles };
+}
+async function enregistrerReperage(db, dossierId, reperage) {
+  await db.prepare("UPDATE dossiers SET reperage = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?2").bind(JSON.stringify(reperage), dossierId).run();
+}
+dossiers.get("/:id/reperage", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  return c.json(await vueReperage(c.env.DB, dossier));
+});
+dossiers.post("/:id/reperage/photos", async (c) => {
+  const { user, dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  const form = await c.req.formData();
+  const file = form.get("file");
+  if (!(file instanceof File)) return c.json({ error: "champ 'file' requis" }, 400);
+  const type = file.type || "image/jpeg";
+  if (!TYPES_IMAGE_ANALYSABLES.includes(type)) return c.json({ error: "image JPEG, PNG, WebP ou GIF seulement" }, 400);
+  const octets = await file.arrayBuffer();
+  if (octets.byteLength > TAILLE_MAX_ANALYSE) return c.json({ error: "image trop lourde (4,5 Mo au plus)" }, 400);
+  const n = (await c.env.DB.prepare("SELECT COUNT(*) AS n FROM reperage_photos WHERE dossier_id = ?1").bind(dossier.id).first())?.n ?? 0;
+  if (n >= MAX_PHOTOS_REPERAGE) return c.json({ error: `${MAX_PHOTOS_REPERAGE} captures au plus : retirez-en une d'abord` }, 400);
+  const id = newId("rep");
+  const ext = type === "image/png" ? "png" : type === "image/webp" ? "webp" : type === "image/gif" ? "gif" : "jpg";
+  const r2Key = `photos/${dossier.id}/reperage/${id}.${ext}`;
+  await c.env.PHOTOS.put(r2Key, octets, { httpMetadata: { contentType: type } });
+  const nomFichier = String(file.name || "").slice(0, 200) || null;
+  await c.env.DB.prepare("INSERT INTO reperage_photos (id, dossier_id, r2_key, nom_fichier, created_by) VALUES (?1, ?2, ?3, ?4, ?5)")
+    .bind(id, dossier.id, r2Key, nomFichier, user?.id ?? null).run();
+  return c.json(await c.env.DB.prepare("SELECT id, nom_fichier, created_at FROM reperage_photos WHERE id = ?1").bind(id).first(), 201);
+});
+dossiers.get("/:id/reperage/photos/:pid/fichier", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.notFound();
+  const row = await c.env.DB.prepare("SELECT * FROM reperage_photos WHERE id = ?1 AND dossier_id = ?2").bind(c.req.param("pid"), dossier.id).first();
+  if (!row) return c.notFound();
+  const obj = await c.env.PHOTOS.get(row.r2_key);
+  if (!obj) return c.notFound();
+  return new Response(obj.body, {
+    headers: { "content-type": obj.httpMetadata?.contentType ?? "image/jpeg", "cache-control": "private, max-age=86400" }
+  });
+});
+dossiers.delete("/:id/reperage/photos/:pid", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  const row = await c.env.DB.prepare("SELECT * FROM reperage_photos WHERE id = ?1 AND dossier_id = ?2").bind(c.req.param("pid"), dossier.id).first();
+  if (!row) return c.json({ error: "capture introuvable" }, 404);
+  await c.env.DB.prepare("DELETE FROM reperage_photos WHERE id = ?1").bind(row.id).run();
+  await c.env.PHOTOS.delete(row.r2_key);
+  return c.json({ ok: true });
+});
+dossiers.post("/:id/reperage/analyser", async (c) => {
+  const { user, dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  const rows = (await c.env.DB.prepare("SELECT * FROM reperage_photos WHERE dossier_id = ?1 ORDER BY created_at ASC LIMIT ?2").bind(dossier.id, MAX_PHOTOS_REPERAGE).all()).results;
+  if (!rows.length) return c.json({ error: "ajoutez au moins une capture Google Maps" }, 400);
+  if (!c.env.ANTHROPIC_API_KEY) return c.json({ error: "analyse IA indisponible : aucune clé API configurée" }, 503);
+  const composantes = (await c.env.DB.prepare("SELECT id, name, cat, actif FROM components WHERE dossier_id = ?1 ORDER BY sort_order ASC, created_at ASC").bind(dossier.id).all()).results;
+  if (!composantes.length) return c.json({ error: "aucune composante au dossier" }, 400);
+  const images = [];
+  for (const row of rows) {
+    const obj = await c.env.PHOTOS.get(row.r2_key);
+    if (!obj) continue;
+    images.push({ base64: arrayBufferToBase64(await obj.arrayBuffer()), mediaType: obj.httpMetadata?.contentType ?? "image/jpeg" });
+  }
+  if (!images.length) return c.json({ error: "captures introuvables" }, 400);
+  let r;
+  try {
+    r = await analyserReperage(c.env.ANTHROPIC_API_KEY, { images, dossier, composantes });
+  } catch (e) {
+    return c.json({ error: `l'analyse IA a échoué : ${String(e && e.message || e).slice(0, 200)}` }, 502);
+  }
+  // Une nouvelle analyse repart à zéro, sauf pour les cartes déjà triées.
+  const avant = lireReperage(dossier);
+  const reperage = { ...r, analyse_le: new Date().toISOString(), analyse_par: user?.id ?? null, nb_photos: images.length, decisions: avant?.decisions ?? {} };
+  await enregistrerReperage(c.env.DB, dossier.id, reperage);
+  return c.json({ ...await vueReperage(c.env.DB, { ...dossier, reperage: JSON.stringify(reperage) }) });
+});
+// Tri de l'ingénieur, carte par carte : { cle, decision }. La clé est l'id
+// d'une composante (garder → actif = 1, retirer → actif = 0) ou celle d'une
+// nouvelle proposée par l'IA (garder → créée, retirer → écartée).
+// decision: null annule le tri de la carte.
+dossiers.post("/:id/reperage/decision", async (c) => {
+  const { user, dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  const body2 = await c.req.json().catch(() => ({}));
+  const cle = String(body2.cle ?? "");
+  const decision = body2.decision === "garder" || body2.decision === "retirer" ? body2.decision : null;
+  if (body2.decision != null && !decision) return c.json({ error: "decision : garder, retirer ou null" }, 400);
+  const reperage = lireReperage(dossier) ?? { propositions: [], nouvelles: [], decisions: {} };
+  reperage.decisions = reperage.decisions && typeof reperage.decisions === "object" ? reperage.decisions : {};
+  const nouvelle = (reperage.nouvelles || []).find((x) => x.cle === cle);
+  let composante = null;
+  if (nouvelle) {
+    const deja = reperage.decisions[cle];
+    if (decision === "garder" && !(deja && deja.component_id)) {
+      const depart = await c.env.DB.prepare("SELECT COALESCE(MAX(sort_order), -1) AS m FROM components WHERE dossier_id = ?1").bind(dossier.id).first();
+      const biblio = await bibliothequeDuDossier(c.env.DB, dossier.id);
+      const modele = listeDeDepart(biblio).find((item) => cleTexte(item.name) === cleTexte(nouvelle.name)) ?? null;
+      const cat = modele?.cat ?? nouvelle.cat;
+      const id = newId("cmp");
+      await c.env.DB.prepare(
+        `INSERT INTO components (id, dossier_id, cat, name, qty, ai_suggested, sort_order, useful_life_years, uniformat_code, attributs, actif)
+         VALUES (?1, ?2, ?3, ?4, '—', 1, ?5, ?6, ?7, ?8, 1)`
+      ).bind(id, dossier.id, cat, nouvelle.name, (depart?.m ?? -1) + 1, modele?.vu ?? DEFAULT_USEFUL_LIFE_YEARS[cat] ?? ALLOCATION_USEFUL_LIFE,
+        modele?.code ?? null, modele ? JSON.stringify({ type: modele.type, "unité": modele.unite }) : null).run();
+      await noterJournal(c.env.DB, { dossierId: dossier.id, componentId: id, userId: user?.id, action: "ajout", champs: [{ champ: "name", avant: null, apres: nouvelle.name }] });
+      composante = await c.env.DB.prepare("SELECT * FROM components WHERE id = ?1").bind(id).first();
+      reperage.decisions[cle] = { decision, component_id: id };
+    } else if (decision === "garder") {
+      composante = await c.env.DB.prepare("SELECT * FROM components WHERE id = ?1 AND dossier_id = ?2").bind(deja.component_id, dossier.id).first();
+      if (composante && composante.actif === 0) {
+        await c.env.DB.prepare("UPDATE components SET actif = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1").bind(composante.id).run();
+        composante = { ...composante, actif: 1 };
+      }
+    } else {
+      // Écartée, ou tri annulé : la composante déjà créée sort de la visite
+      // sans être supprimée (ses données restent si on la reprend).
+      if (deja && deja.component_id) {
+        await c.env.DB.prepare("UPDATE components SET actif = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1 AND dossier_id = ?2").bind(deja.component_id, dossier.id).run();
+        composante = await c.env.DB.prepare("SELECT * FROM components WHERE id = ?1").bind(deja.component_id).first();
+      }
+      if (decision) reperage.decisions[cle] = { decision, component_id: deja?.component_id ?? null };
+      else delete reperage.decisions[cle];
+    }
+  } else {
+    const avant = await c.env.DB.prepare("SELECT * FROM components WHERE id = ?1 AND dossier_id = ?2").bind(cle, dossier.id).first();
+    if (!avant) return c.json({ error: "composante introuvable" }, 404);
+    const precedente = reperage.decisions[cle];
+    // Annuler remet la composante dans l'état où le tri l'avait trouvée.
+    const actif = decision ? (decision === "garder" ? 1 : 0) : (precedente && precedente.actif_avant != null ? precedente.actif_avant : avant.actif);
+    if (actif !== avant.actif) {
+      await c.env.DB.prepare("UPDATE components SET actif = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?2").bind(actif, cle).run();
+      await noterJournal(c.env.DB, { dossierId: dossier.id, componentId: cle, userId: user?.id, action: "modification", champs: differences(avant, { ...avant, actif }, ["actif"].filter((k) => k in LIBELLES_CHAMPS)) });
+    }
+    composante = { ...avant, actif };
+    if (decision) reperage.decisions[cle] = { decision, actif_avant: precedente && precedente.actif_avant != null ? precedente.actif_avant : avant.actif };
+    else delete reperage.decisions[cle];
+  }
+  await enregistrerReperage(c.env.DB, dossier.id, reperage);
+  return c.json({ decisions: reperage.decisions, composante });
 });
 // Historique du dossier, du plus récent au plus ancien ; ?composante= pour
 // une seule fiche.

@@ -140,7 +140,7 @@ const IMM_ENTRETIENS = [
 const fmtCAD = new Intl.NumberFormat('fr-CA', { style: 'currency', currency: 'CAD', maximumFractionDigits: 0 });
 
 const state = {
-  screen: 'loading', // loading | login | dossiers | accueil | immeuble | liste | ajout | fiche | synthese
+  screen: 'loading', // loading | login | dossiers | accueil | immeuble | reperage | liste | ajout | fiche | synthese
   token: null,
   user: null,
   online: navigator.onLine,
@@ -160,6 +160,8 @@ const state = {
   inactifs: [],          // composantes retirées de la visite, réactivables
   catalogue: null,       // bibliothèque de la firme : [{ cat, name, vu, code }]
   ajout: null,           // { q, cat, vu } — ajout d'une composante trouvée sur place
+  reperage: null,        // repérage Google Maps avant la visite (voir chargerReperage)
+  ficheEntree: null,     // 'gauche' | 'droite' : côté d'où arrive la fiche après un glissement
   filter: 'all',
   search: '',
 
@@ -227,11 +229,21 @@ function toInt(v) {
 }
 
 let toastTimer = null;
+let toastAction = null;
 function showToast(msg) {
+  toastAction = null;
   state.toast = msg;
   render();
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { state.toast = null; render(); }, 2600);
+}
+// Toast avec un bouton (« Annuler ») : reste plus longtemps, le temps de se raviser.
+function showToastAction(msg, label, fn) {
+  toastAction = fn;
+  state.toast = { msg, label };
+  renderSiPossible();
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { state.toast = null; toastAction = null; renderSiPossible(); }, 5000);
 }
 
 function friendlyError(e) {
@@ -862,9 +874,11 @@ async function openFiche(id) {
     const comp = avecEnAttente(enAttente
       ? ((await HL.lire(`component:${id}`)) || enAttente.local)
       : await lireApi(`component:${id}`, `/api/components/${id}`));
+    if (state.activeId !== id) return; // une autre fiche a été ouverte entre-temps
     state.activeComponent = comp;
     state.ficheLoading = false;
     render();
+    state.ficheEntree = null;
     loadPhotoBlobs(comp.photos || []);
   } catch (e) {
     state.ficheLoading = false;
@@ -949,8 +963,10 @@ async function setActif(id, actif) {
     showToast('Composante réactivée');
     if (!state.inactifs.length && state.filter === 'inactifs') state.filter = 'all';
   } else {
-    showToast('Composante retirée de la visite');
-    state.screen = 'liste';
+    if (state.screen === 'fiche') state.screen = 'liste';
+    const nom = (tous.find(c => c.id === id) || {}).name;
+    showToastAction(nom ? `« ${nom} » retirée de la visite` : 'Composante retirée de la visite', 'Annuler', () => setActif(id, true));
+    return;
   }
   render();
 }
@@ -1923,10 +1939,304 @@ function onNoteFallbackSend() {
 async function saveFiche() {
   if (!state.activeId) return;
   const id = state.activeId;
+  // La suivante, c'est la prochaine à documenter dans l'ordre de la liste.
+  const suivante = voisineFiche(1, c => !c.done && c.id !== id);
   applyComponentPatch(id, { done: 1 });
-  state.screen = 'liste';
-  render();
+  if (suivante) allerFiche(suivante, 1);
+  else { state.screen = 'liste'; render(); showToast('Toutes les composantes de la liste sont documentées.'); }
   try { await patchComponent(id, { done: 1 }); } catch (e) { /* error already surfaced */ }
+}
+
+/* ---------- Passer d'une fiche à l'autre (glisser, flèches) ---------- */
+
+// Ordre de la liste à l'écran : par catégorie, puis dans l'ordre du dossier.
+function ordreListe() {
+  const cles = Object.keys(CATS);
+  const rang = c => { const i = cles.indexOf(c.cat); return i < 0 ? cles.length : i; };
+  return state.components
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => (rang(a.c) - rang(b.c)) || (a.i - b.i))
+    .map(x => x.c);
+}
+
+// Voisine de la fiche ouverte dans la liste filtrée (sens : 1 suivante, -1
+// précédente). La fiche ouverte peut ne plus correspondre au filtre (« À
+// faire » qu'on vient de documenter) : on part quand même de sa place.
+function voisineFiche(sens, critere) {
+  const ordre = ordreListe();
+  const visibles = new Set(filteredComponents().map(c => c.id));
+  const i = ordre.findIndex(c => c.id === state.activeId);
+  if (i < 0) return null;
+  for (let j = i + sens; j >= 0 && j < ordre.length; j += sens) {
+    const c = ordre[j];
+    if (critere ? critere(c) : visibles.has(c.id)) return c.id;
+  }
+  return null;
+}
+
+function positionFiche() {
+  const liste = ordreListe().filter(c => filteredComponents().some(f => f.id === c.id));
+  const i = liste.findIndex(c => c.id === state.activeId);
+  return i < 0 ? null : { n: i + 1, total: liste.length };
+}
+
+// sens 1 : la nouvelle fiche arrive par la droite (on avance), -1 par la gauche.
+function allerFiche(id, sens) {
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  state.ficheEntree = sens > 0 ? 'droite' : 'gauche';
+  window.scrollTo(0, 0);
+  openFiche(id);
+}
+
+function ficheVoisine(sens) {
+  const id = voisineFiche(sens);
+  if (id) { allerFiche(id, sens); return true; }
+  showToast(sens > 0 ? 'Dernière composante de la liste' : 'Première composante de la liste');
+  return false;
+}
+
+/* ============================================================
+   Repérage Google Maps, avant la visite
+   ------------------------------------------------------------
+   Captures de Street View et de la vue satellite → pré-tri par l'IA
+   (présente, absente, incertaine, plus ce qui manque à la liste) → tri
+   de l'ingénieur, une carte à la fois : glisser à droite pour garder dans
+   la visite, à gauche pour retirer. Demande du réseau.
+   ============================================================ */
+
+function nouvelEtatReperage(dossierId) {
+  return { dossierId, chargement: true, photos: [], max: 8, analyse: null, blobs: {}, envoi: 0, analyseEnCours: false, tri: false, tout: false, historique: [], decisionEnCours: false };
+}
+
+async function ouvrirReperage() {
+  const d = state.dossier;
+  if (!d) return;
+  if (!state.reperage || state.reperage.dossierId !== d.id) state.reperage = nouvelEtatReperage(d.id);
+  state.reperage.tri = false;
+  state.screen = 'reperage';
+  render();
+  if (!state.online) { state.reperage.chargement = false; render(); return; }
+  try {
+    const r = await apiJson(`/api/dossiers/${d.id}/reperage`);
+    if (!state.reperage || state.reperage.dossierId !== d.id) return;
+    Object.assign(state.reperage, { photos: r.photos || [], max: r.max_photos || 8, analyse: r.analyse || null, chargement: false });
+    renderSiPossible();
+    chargerBlobsReperage();
+  } catch (e) {
+    if (state.reperage) state.reperage.chargement = false;
+    if (e.message !== 'SESSION_EXPIRED') { state.error = friendlyError(e); render(); }
+  }
+}
+
+async function chargerBlobsReperage() {
+  const R = state.reperage;
+  if (!R) return;
+  for (const p of R.photos) {
+    if (R.blobs[p.id]) continue;
+    try {
+      const res = await apiFetch(`/api/dossiers/${R.dossierId}/reperage/photos/${p.id}/fichier`);
+      if (!res.ok) continue;
+      R.blobs[p.id] = URL.createObjectURL(await res.blob());
+      if (state.screen === 'reperage') renderSiPossible();
+    } catch (e) { /* vignette manquante : pas grave */ }
+  }
+}
+
+async function ajouterCapturesReperage(files) {
+  const R = state.reperage;
+  if (!R || !files.length) return;
+  if (!state.online) { showToast('Le repérage demande du réseau.'); return; }
+  const place = Math.max(0, R.max - R.photos.length);
+  const lot = Array.from(files).slice(0, place);
+  if (lot.length < files.length) showToast(`${R.max} captures au plus : ${files.length - lot.length} ignorée${files.length - lot.length > 1 ? 's' : ''}.`);
+  for (const f of lot) {
+    R.envoi += 1; render();
+    try {
+      const fichier = await reduirePhoto(f);
+      const fd = new FormData();
+      fd.append('file', fichier, fichier.name || 'capture.jpg');
+      const p = await apiJson(`/api/dossiers/${R.dossierId}/reperage/photos`, { method: 'POST', body: fd }, { timeout: 60000 });
+      R.photos.push(p);
+      R.blobs[p.id] = URL.createObjectURL(fichier);
+    } catch (e) {
+      if (e.message !== 'SESSION_EXPIRED') state.error = friendlyError(e);
+    } finally {
+      R.envoi -= 1; render();
+    }
+  }
+}
+
+async function retirerCaptureReperage(pid) {
+  const R = state.reperage;
+  if (!R) return;
+  try {
+    await apiJson(`/api/dossiers/${R.dossierId}/reperage/photos/${pid}`, { method: 'DELETE' });
+    R.photos = R.photos.filter(p => p.id !== pid);
+    if (R.blobs[pid]) { URL.revokeObjectURL(R.blobs[pid]); delete R.blobs[pid]; }
+    render();
+  } catch (e) {
+    if (e.message !== 'SESSION_EXPIRED') { state.error = friendlyError(e); render(); }
+  }
+}
+
+async function analyserReperage() {
+  const R = state.reperage;
+  if (!R || R.analyseEnCours || !R.photos.length) return;
+  if (!state.online) { showToast('Le pré-tri par l’IA demande du réseau.'); return; }
+  R.analyseEnCours = true; state.error = null; render();
+  try {
+    const r = await apiJson(`/api/dossiers/${R.dossierId}/reperage/analyser`, { method: 'POST' }, { timeout: 120000 });
+    R.analyse = r.analyse || null;
+    R.historique = [];
+    R.tri = cartesReperage().length > 0;
+  } catch (e) {
+    if (e.message !== 'SESSION_EXPIRED') state.error = friendlyError(e);
+  } finally {
+    R.analyseEnCours = false; render();
+  }
+}
+
+// Une composante du dossier, où qu'elle soit (dans la visite ou retirée).
+function composanteDuDossier(id) {
+  return state.components.find(c => c.id === id) || state.inactifs.find(c => c.id === id) || null;
+}
+
+// Place une composante reçue du serveur dans la bonne liste, à son rang.
+function integrerComposante(comp) {
+  if (!comp) return;
+  const existante = composanteDuDossier(comp.id);
+  const fusion = Object.assign({ photos: 0 }, existante || {}, comp, existante ? { photos: existante.photos } : {});
+  const tous = state.components.concat(state.inactifs).filter(c => c.id !== comp.id).concat([fusion]);
+  const ordre = (a, b) => (a.sort_order || 0) - (b.sort_order || 0);
+  state.components = tous.filter(c => c.actif !== 0).sort(ordre);
+  state.inactifs = tous.filter(c => c.actif === 0).sort(ordre);
+}
+
+const LIBELLES_VERDICT = {
+  present:   { txt: 'Visible sur les images', couleur: 'var(--green)' },
+  absent:    { txt: 'Absente des images', couleur: 'var(--orange)' },
+  incertain: { txt: 'Pas visible d’ici', couleur: 'var(--ink-500)' },
+};
+
+// Les cartes à trier. Par défaut, seulement celles où l'IA propose un
+// changement : retirer une composante qu'elle ne voit pas, réactiver une
+// composante désactivée qu'elle voit, ajouter ce qui manque à la liste.
+// « Tout trier » ajoute les autres.
+function cartesReperage(opts) {
+  const R = state.reperage;
+  const a = R && R.analyse;
+  if (!a) return [];
+  const tout = opts && opts.tout != null ? opts.tout : R.tout;
+  const dec = a.decisions || {};
+  const cartes = [];
+  for (const n of a.nouvelles || []) {
+    if (dec[n.cle]) continue;
+    cartes.push({ cle: n.cle, nom: n.name, cat: n.cat, verdict: 'present', confiance: null, raison: n.raison, etat: 'nouvelle', propose: 'garder', rang: 1 });
+  }
+  for (const p of a.propositions || []) {
+    if (dec[p.component_id]) continue;
+    const c = composanteDuDossier(p.component_id);
+    if (!c) continue;
+    const actif = c.actif !== 0;
+    const change = (p.verdict === 'absent' && actif) || (p.verdict === 'present' && !actif);
+    if (!change && !tout) continue;
+    cartes.push({
+      cle: c.id, nom: c.name, cat: c.cat, verdict: p.verdict, confiance: p.confiance, raison: p.raison,
+      etat: actif ? 'active' : 'inactive',
+      propose: p.verdict === 'absent' ? 'retirer' : p.verdict === 'present' ? 'garder' : null,
+      rang: change ? 0 : 2,
+    });
+  }
+  // D'abord les changements proposés (les plus sûrs en tête), puis les
+  // nouvelles, puis le reste.
+  return cartes.sort((x, y) => (x.rang - y.rang) || ((y.confiance || 0) - (x.confiance || 0)));
+}
+
+function bilanReperage() {
+  const R = state.reperage;
+  const a = R && R.analyse;
+  if (!a) return null;
+  const dec = a.decisions || {};
+  const props = a.propositions || [];
+  const nb = v => props.filter(p => p.verdict === v).length;
+  const valeurs = Object.values(dec);
+  return {
+    presentes: nb('present'), absentes: nb('absent'), incertaines: nb('incertain'), nouvelles: (a.nouvelles || []).length,
+    triees: valeurs.length,
+    gardees: valeurs.filter(d => d.decision === 'garder').length,
+    retirees: valeurs.filter(d => d.decision === 'retirer').length,
+    aTrier: cartesReperage({ tout: false }).length,
+    autres: cartesReperage({ tout: true }).length - cartesReperage({ tout: false }).length,
+  };
+}
+
+async function deciderCarte(cle, decision) {
+  const R = state.reperage;
+  if (!R || !cle) return;
+  if (!state.online) { showToast('Le tri demande du réseau.'); render(); return; }
+  if (R.decisionEnCours) { render(); return; }
+  R.decisionEnCours = true;
+  // La carte quitte la pile tout de suite ; le serveur confirme derrière.
+  const decisionsAvant = Object.assign({}, R.analyse.decisions || {});
+  R.analyse.decisions = Object.assign({}, decisionsAvant, { [cle]: { decision } });
+  R.historique.push(cle);
+  render();
+  try {
+    const r = await apiJson(`/api/dossiers/${R.dossierId}/reperage/decision`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cle, decision }),
+    });
+    R.analyse.decisions = r.decisions || {};
+    integrerComposante(r.composante);
+  } catch (e) {
+    R.analyse.decisions = decisionsAvant;
+    R.historique = R.historique.filter(x => x !== cle);
+    if (e.message !== 'SESSION_EXPIRED') state.error = friendlyError(e);
+  } finally {
+    R.decisionEnCours = false;
+    render();
+  }
+}
+
+async function annulerDerniereCarte() {
+  const R = state.reperage;
+  if (!R || !R.historique.length || R.decisionEnCours) return;
+  if (!state.online) { showToast('Le tri demande du réseau.'); return; }
+  const cle = R.historique[R.historique.length - 1];
+  R.decisionEnCours = true; render();
+  try {
+    const r = await apiJson(`/api/dossiers/${R.dossierId}/reperage/decision`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cle, decision: null }),
+    });
+    R.analyse.decisions = r.decisions || {};
+    integrerComposante(r.composante);
+    R.historique.pop();
+    R.tri = true;
+  } catch (e) {
+    if (e.message !== 'SESSION_EXPIRED') state.error = friendlyError(e);
+  } finally {
+    R.decisionEnCours = false; render();
+  }
+}
+
+// Au retour du repérage, la liste et sa copie hors connexion suivent le tri.
+function quitterReperage() {
+  state.screen = 'accueil';
+  render();
+  const d = state.dossier;
+  if (d && state.online && !state.envois.length) {
+    lireApi(`components:${d.id}`, `/api/dossiers/${d.id}/components`).then(liste => {
+      if (!state.dossier || state.dossier.id !== d.id || state.envois.length) return;
+      const comps = avecCreations(liste, d.id).map(avecEnAttente);
+      state.components = comps.filter(c => c.actif !== 0);
+      state.inactifs = comps.filter(c => c.actif === 0);
+      renderSiPossible();
+    }).catch(() => { /* la liste locale reste valable */ });
+  }
+}
+
+function lienGoogleMaps(d) {
+  const q = encodeURIComponent([d.address, d.city].filter(Boolean).join(', ') || d.name || '');
+  return `https://www.google.com/maps/search/?api=1&query=${q}`;
 }
 
 /* ============================================================
@@ -2238,6 +2548,7 @@ function bodyForScreen() {
     case 'dossiers': return dossiersHtml();
     case 'accueil': return accueilHtml();
     case 'immeuble': return immeubleHtml();
+    case 'reperage': return reperageHtml();
     case 'liste': return listeHtml();
     case 'ajout': return ajoutHtml();
     case 'fiche': return ficheHtml();
@@ -2304,6 +2615,9 @@ function errorBannerHtml() {
 
 function toastHtml() {
   if (!state.toast) return '';
+  if (typeof state.toast === 'object') {
+    return `<div class="toast toast-action"><span>${esc(state.toast.msg)}</span><button data-action="toast-action">${esc(state.toast.label)}</button></div>`;
+  }
   return `<div class="toast">${esc(state.toast)}</div>`;
 }
 
@@ -2408,6 +2722,14 @@ function accueilHtml() {
       <div class="stat-tile"><div class="num accent">${st.critical}</div><div class="lbl">À traiter</div></div>
       <div class="stat-tile"><div class="num">${st.todo}</div><div class="lbl">À faire</div></div>
     </div>
+    <button class="nav-card" data-action="go-reperage">
+      <div class="icon"><i data-lucide="map"></i></div>
+      <div class="mid">
+        <div class="t">Repérage Google Maps</div>
+        <div class="s">${esc(reperageResumeAccueil())}</div>
+      </div>
+      <i data-lucide="chevron-right" class="go"></i>
+    </button>
     <button class="nav-card" data-action="go-immeuble">
       <div class="icon"><i data-lucide="clipboard-list"></i></div>
       <div class="mid">
@@ -2547,6 +2869,126 @@ function immeubleHtml() {
   </div>`;
 }
 
+/* ---------- Repérage Google Maps ---------- */
+
+function reperageResumeAccueil() {
+  const R = state.reperage;
+  if (!R || !state.dossier || R.dossierId !== state.dossier.id || !R.analyse) return 'Captures Street View et satellite : l’IA pré-trie les composantes';
+  const b = bilanReperage();
+  if (b.aTrier) return `${b.aTrier} carte${b.aTrier > 1 ? 's' : ''} à trier · ${b.triees} triée${b.triees > 1 ? 's' : ''}`;
+  return `Pré-tri fait · ${b.triees} carte${b.triees > 1 ? 's' : ''} triée${b.triees > 1 ? 's' : ''}`;
+}
+
+function carteHtml(carte, i) {
+  const info = catInfo(carte.cat);
+  const v = LIBELLES_VERDICT[carte.verdict] || LIBELLES_VERDICT.incertain;
+  const etat = carte.etat === 'nouvelle' ? 'Pas dans la liste — l’IA propose de l’ajouter'
+    : carte.etat === 'inactive' ? 'Actuellement désactivée' : 'Actuellement dans la visite';
+  const conseil = carte.propose === 'retirer' ? 'Proposé : retirer' : carte.propose === 'garder' ? (carte.etat === 'active' ? 'Proposé : garder' : carte.etat === 'nouvelle' ? 'Proposé : ajouter' : 'Proposé : réactiver') : 'À vous de voir';
+  // Seule la carte du dessus se glisse ; les deux suivantes font la pile.
+  return `<div class="carte ${i === 0 ? 'dessus' : 'dessous d' + i}" ${i === 0 ? `data-swipe="carte" data-cle="${esc(carte.cle)}"` : ''}>
+    <div class="tampon garder">Garder</div>
+    <div class="tampon retirer">Retirer</div>
+    <div class="carte-cat"><i data-lucide="${info.icon}"></i>${esc(info.label)}</div>
+    <div class="carte-nom">${esc(carte.nom)}</div>
+    <div class="carte-etat">${esc(etat)}</div>
+    <div class="carte-ia">
+      <div class="carte-ia-hdr"><i data-lucide="sparkles"></i><span style="color:${v.couleur}">${esc(v.txt)}</span>${carte.confiance != null ? `<span class="conf">${carte.confiance} %</span>` : ''}</div>
+      ${carte.raison ? `<div class="carte-raison">${esc(carte.raison)}</div>` : ''}
+      <div class="carte-conseil ${carte.propose || ''}">${esc(conseil)}</div>
+    </div>
+  </div>`;
+}
+
+function reperageHtml() {
+  const d = state.dossier;
+  const R = state.reperage;
+  if (!d || !R) return loadingHtml();
+  const entete = (titre, sous) => `
+    <div class="hdr">
+      <div class="hdr-row">
+        <button class="hdr-back" data-action="${R.tri ? 'reperage-fin-tri' : 'reperage-quitter'}"><i data-lucide="chevron-left"></i>${R.tri ? 'Repérage' : 'Dossier'}</button>
+      </div>
+      <h2>${titre}</h2>
+      <div class="hdr-sub">${sous}</div>
+    </div>`;
+  if (!state.online) {
+    return `<div class="scr-reperage">${entete('Repérage Google Maps', esc(d.name))}<div class="rep-body"><div class="empty-state">Le repérage demande du réseau. Faites-le au bureau, avant de partir.</div></div></div>`;
+  }
+  if (R.chargement) return `<div class="scr-reperage">${entete('Repérage Google Maps', esc(d.name))}${loadingHtml()}</div>`;
+
+  if (R.tri) {
+    const cartes = cartesReperage();
+    const b = bilanReperage();
+    const pile = cartes.slice(0, 3).map(carteHtml).reverse().join('');
+    const fin = !cartes.length ? `
+      <div class="rep-fini">
+        <div class="icon"><i data-lucide="check"></i></div>
+        <div class="t">Tri terminé</div>
+        <div class="s">${b.gardees} gardée${b.gardees > 1 ? 's' : ''} · ${b.retirees} retirée${b.retirees > 1 ? 's' : ''}. Tout reste modifiable pendant la visite.</div>
+        <button class="btn-cta" data-action="reperage-quitter"><i data-lucide="play"></i>Retour au dossier</button>
+        ${!R.tout && b.autres ? `<button class="btn-outline" data-action="reperage-tout"><i data-lucide="layers"></i>Trier aussi les ${b.autres} autres</button>` : ''}
+        ${R.historique.length ? `<button class="btn-outline" data-action="carte-annuler" ${R.decisionEnCours ? 'disabled' : ''}><i data-lucide="undo-2"></i>Annuler la dernière carte</button>` : ''}
+      </div>` : '';
+    return `
+    <div class="scr-reperage">
+      ${entete('Tri des composantes', cartes.length ? `${cartes.length} carte${cartes.length > 1 ? 's' : ''} · glissez à droite pour garder, à gauche pour retirer` : esc(d.name))}
+      <div class="rep-body">
+        ${cartes.length ? `<div class="pile">${pile}</div>
+        <div class="pile-actions">
+          <button class="rond retirer" data-action="carte-retirer" aria-label="Retirer de la visite" ${R.decisionEnCours ? 'disabled' : ''}><i data-lucide="x"></i></button>
+          <button class="rond annuler" data-action="carte-annuler" aria-label="Annuler la dernière carte" ${R.historique.length && !R.decisionEnCours ? '' : 'disabled'}><i data-lucide="undo-2"></i></button>
+          <button class="rond garder" data-action="carte-garder" aria-label="Garder dans la visite" ${R.decisionEnCours ? 'disabled' : ''}><i data-lucide="check"></i></button>
+        </div>` : fin}
+      </div>
+    </div>`;
+  }
+
+  const photosHtml = R.photos.map(p => {
+    const url = R.blobs[p.id];
+    return `<div class="rep-photo">${url ? `<img src="${url}" alt="">` : `<i data-lucide="loader-2" class="spin"></i>`}
+      <button class="del" data-action="reperage-del" data-id="${esc(p.id)}" aria-label="Retirer cette capture"><i data-lucide="x"></i></button></div>`;
+  }).join('');
+  const plein = R.photos.length >= R.max;
+  const b = bilanReperage();
+  const a = R.analyse;
+  const bilanHtml = a ? `
+    <div class="rep-bilan">
+      <div class="rep-bilan-hdr"><i data-lucide="sparkles"></i>Pré-tri de l'IA${a.nb_photos ? ` · ${a.nb_photos} capture${a.nb_photos > 1 ? 's' : ''}` : ''}</div>
+      ${a.resume ? `<div class="rep-resume">${esc(a.resume)}</div>` : ''}
+      <div class="rep-chiffres">
+        <div><b>${b.presentes}</b><span>visibles</span></div>
+        <div><b>${b.absentes}</b><span>absentes</span></div>
+        <div><b>${b.incertaines}</b><span>pas visibles</span></div>
+        <div><b>${b.nouvelles}</b><span>à ajouter</span></div>
+      </div>
+      ${b.aTrier ? `<button class="btn-cta" data-action="reperage-trier"><i data-lucide="layers"></i>Trier ${b.aTrier} carte${b.aTrier > 1 ? 's' : ''}</button>`
+        : `<div class="rep-ok"><i data-lucide="check"></i>${b.triees} carte${b.triees > 1 ? 's' : ''} triée${b.triees > 1 ? 's' : ''}${b.autres ? '' : ' — rien d’autre à trier'}</div>
+           ${b.autres ? `<button class="btn-outline" data-action="reperage-tout"><i data-lucide="layers"></i>Revoir les ${b.autres} autres</button>` : ''}`}
+    </div>` : '';
+
+  return `
+  <div class="scr-reperage">
+    ${entete('Repérage Google Maps', `${esc(d.name)}${d.address ? ' · ' + esc(d.address) : ''}`)}
+    <div class="rep-body">
+      <p class="imm-hint">Avant la visite : prenez des captures d'écran de Street View (façades, entrées, stationnement) et de la vue satellite (toiture, cour, piscine). L'IA s'en sert pour pré-trier la liste ; vous tranchez ensuite, carte par carte.</p>
+      <a class="btn-outline rep-maps" href="${esc(lienGoogleMaps(d))}" target="_blank" rel="noopener"><i data-lucide="map"></i>Ouvrir l'adresse dans Google Maps</a>
+
+      <div class="section-lbl" style="margin-top:22px">Captures (${R.photos.length}/${R.max})</div>
+      <div class="rep-photos">
+        ${photosHtml}
+        ${plein ? '' : `<button class="rep-ajout" data-action="reperage-ajout" ${R.envoi ? 'disabled' : ''}><i data-lucide="${R.envoi ? 'loader-2' : 'image-plus'}" class="${R.envoi ? 'spin' : ''}"></i><span>${R.envoi ? 'Envoi…' : 'Ajouter'}</span></button>`}
+      </div>
+      <input type="file" accept="image/*" multiple id="reperageInput" data-role="reperage-input" style="display:none">
+
+      <button class="btn-cta" data-action="reperage-analyser" ${R.analyseEnCours || !R.photos.length || R.envoi ? 'disabled' : ''} style="margin-top:18px">
+        <i data-lucide="${R.analyseEnCours ? 'loader-2' : 'sparkles'}" class="${R.analyseEnCours ? 'spin' : ''}"></i>${R.analyseEnCours ? 'Analyse des captures…' : (a ? 'Refaire le pré-tri' : "Pré-trier avec l'IA")}
+      </button>
+      ${bilanHtml}
+    </div>
+  </div>`;
+}
+
 /* ---------- Liste des composantes ---------- */
 
 function inactifsGroups() {
@@ -2560,8 +3002,11 @@ function inactifsGroups() {
     .map(g => Object.assign(g, { inactifs: true, done: 0, total: g.items.length }));
 }
 
+// Glisser vers la droite la remet dans la visite.
 function inactifRowHtml(c) {
-  return `<div class="comp-row inactif">
+  return `<div class="swipe-wrap" data-swipe="reactiver" data-id="${esc(c.id)}">
+    <div class="swipe-fond reactiver-fond"><i data-lucide="rotate-ccw"></i>Réactiver</div>
+    <div class="comp-row inactif">
     <div class="comp-thumb" style="background:var(--ink-050);color:var(--ink-300)"><i data-lucide="${catInfo(c.cat).icon}"></i></div>
     <div class="comp-mid">
       <div class="name">${esc(c.name)}</div>
@@ -2570,6 +3015,7 @@ function inactifRowHtml(c) {
     <div class="comp-end">
       <button class="reactiver" data-action="reactiver" data-id="${esc(c.id)}"><i data-lucide="rotate-ccw"></i>Réactiver</button>
     </div>
+  </div>
   </div>`;
 }
 
@@ -2607,6 +3053,7 @@ function listeHtml() {
     ${inactifsNote}
     ${missingAI > 0 ? `<div class="missing-banner"><i data-lucide="scan-search"></i><div class="txt"><b>${missingAI} composante${missingAI > 1 ? 's' : ''} suggérée${missingAI > 1 ? 's' : ''}</b> par l'IA, non visitée${missingAI > 1 ? 's' : ''}</div></div>` : ''}
     <div class="list-body">
+      ${groupsHtml ? `<div class="swipe-astuce"><i data-lucide="move-horizontal"></i>${state.filter === 'inactifs' ? 'Glissez une ligne vers la droite pour la réactiver' : 'Glissez une ligne vers la gauche pour la retirer de la visite'}</div>` : ''}
       ${groupsHtml || `<div class="empty-state">Aucune composante ne correspond à ce filtre.</div>`}
       <button class="btn-outline ajout-btn" data-action="go-ajout"><i data-lucide="plus"></i>Ajouter une composante trouvée sur place</button>
     </div>
@@ -2614,8 +3061,11 @@ function listeHtml() {
   </div>`;
 }
 
+// Glisser une ligne vers la gauche la retire de la visite (avec « Annuler »).
 function rowHtml(r) {
-  return `<button class="comp-row" data-action="open-fiche" data-id="${esc(r.id)}">
+  return `<div class="swipe-wrap" data-swipe="retirer" data-id="${esc(r.id)}">
+    <div class="swipe-fond retirer"><i data-lucide="eye-off"></i>Retirer</div>
+    <button class="comp-row" data-action="open-fiche" data-id="${esc(r.id)}">
     <div class="comp-thumb" style="background:${r.thumbBg};color:${r.thumbColor}"><i data-lucide="${r.thumbIcon}"></i></div>
     <div class="comp-mid">
       <div class="name">${esc(r.name)}${r.code ? `<span class="code">${esc(r.code)}</span>` : ''}</div>
@@ -2628,7 +3078,8 @@ function rowHtml(r) {
       <span class="status-pill" style="background:${r.statusBg};color:${r.statusColor}">${esc(r.statusLabel)}</span>
       ${r.rflag ? `<span class="r-pill">R</span>` : ''}
     </div>
-  </button>`;
+  </button>
+  </div>`;
 }
 
 /* ---------- Fiche composante ---------- */
@@ -2757,12 +3208,22 @@ function ficheHtml() {
 
   const noteCard = c.note ? `<div class="note-card"><div class="note-card-hdr"><i data-lucide="mic"></i><span>Note</span></div><div class="note-card-body">${esc(c.note)}</div></div>` : '';
 
+  const pos = positionFiche();
+  const prec = voisineFiche(-1), suiv = voisineFiche(1);
+  const navHtml = pos ? `
+        <div class="fiche-nav" title="Glissez la fiche vers la gauche ou la droite pour changer de composante">
+          <button data-action="fiche-prec" aria-label="Composante précédente" ${prec ? '' : 'disabled'}><i data-lucide="chevron-left"></i></button>
+          <span>${pos.n} / ${pos.total}</span>
+          <button data-action="fiche-suiv" aria-label="Composante suivante" ${suiv ? '' : 'disabled'}><i data-lucide="chevron-right"></i></button>
+        </div>` : '';
+
   return `
-  <div class="scr-fiche">
+  <div class="scr-fiche ${state.ficheEntree ? 'entree-' + state.ficheEntree : ''}" data-swipe="fiche">
     <div class="hdr">
       <div class="hdr-row">
         <button class="hdr-back" data-action="go-liste"><i data-lucide="chevron-left"></i>Composantes</button>
         <span class="save-status" id="ficheStatus"></span>
+        ${navHtml}
       </div>
       <div class="tag-row">
         <span class="cat-tag">${esc(info.label)}</span>
@@ -2914,6 +3375,24 @@ function onRootClick(e) {
     case 'go-accueil': state.screen = 'accueil'; render(); break;
     case 'go-dossiers': state.screen = 'dossiers'; render(); break;
     case 'go-immeuble': state.screen = 'immeuble'; render(); break;
+    case 'go-reperage': ouvrirReperage(); break;
+    case 'reperage-quitter': quitterReperage(); break;
+    case 'reperage-ajout': { const el = document.getElementById('reperageInput'); if (el) el.click(); break; }
+    case 'reperage-del': retirerCaptureReperage(t.dataset.id); break;
+    case 'reperage-analyser': analyserReperage(); break;
+    case 'reperage-trier': if (state.reperage) { state.reperage.tri = true; state.reperage.tout = false; window.scrollTo(0, 0); render(); } break;
+    case 'reperage-tout': if (state.reperage) { state.reperage.tri = true; state.reperage.tout = true; window.scrollTo(0, 0); render(); } break;
+    case 'reperage-fin-tri': if (state.reperage) { state.reperage.tri = false; render(); } break;
+    case 'carte-garder': case 'carte-retirer': {
+      const dessus = document.querySelector('.carte.dessus');
+      if (!dessus || (state.reperage && state.reperage.decisionEnCours)) break;
+      const sens = action === 'carte-garder' ? 1 : -1;
+      dessus.style.transition = 'transform .25s ease-out, opacity .25s ease-out';
+      dessus.style.transform = `translateX(${sens * (window.innerWidth + 80)}px) rotate(${sens * 18}deg)`;
+      setTimeout(() => deciderCarte(dessus.dataset.cle, sens > 0 ? 'garder' : 'retirer'), 200);
+      break;
+    }
+    case 'carte-annuler': annulerDerniereCarte(); break;
     case 'go-liste': state.screen = 'liste'; render(); break;
     case 'go-synth': state.screen = 'synthese'; render(); break;
     case 'go-rafale': ouvrirRafale(); break;
@@ -2928,6 +3407,9 @@ function onRootClick(e) {
     case 'open-fiche': openFiche(t.dataset.id); break;
     case 'filter': state.filter = t.dataset.filter; render(); break;
     case 'desactiver': setActif(t.dataset.id, false); break;
+    case 'fiche-prec': ficheVoisine(-1); break;
+    case 'fiche-suiv': ficheVoisine(1); break;
+    case 'toast-action': { const fn = toastAction; toastAction = null; state.toast = null; clearTimeout(toastTimer); if (fn) fn(); else render(); break; }
     case 'reactiver': setActif(t.dataset.id, true); break;
     case 'go-ajout': ouvrirAjout(); break;
     case 'ajout-reactiver': reactiverEtOuvrir(t.dataset.id); break;
@@ -2991,6 +3473,7 @@ function onRootChange(e) {
   if (!t || !t.matches) return;
   if (t.matches('[data-role="photo-file-input"]')) onPhotoFileChange(e);
   else if (t.matches('[data-role="rafale-choix"]')) { state.rafale.choix[t.dataset.id] = t.value; render(); }
+  else if (t.matches('[data-role="reperage-input"]')) { const f = Array.from(t.files || []); t.value = ''; ajouterCapturesReperage(f); }
 }
 
 function onRootFocusout(e) {
@@ -3018,6 +3501,141 @@ function onRootSubmit(e) {
     doLogin(email, password);
   }
 }
+
+/* ============================================================
+   Glisser (swipe) : lignes de la liste, fiche, cartes du repérage
+   ------------------------------------------------------------
+   Un seul moteur à base de Pointer Events. Le geste ne démarre que s'il
+   est franchement horizontal : un défilement vertical reste au navigateur
+   (touch-action: pan-y). Un geste glissé n'est jamais pris pour un clic.
+   ============================================================ */
+
+const glisse = { zone: null, type: null, els: [], x0: 0, y0: 0, t0: 0, dx: 0, parti: false, pointeur: null, seuilPasse: false, bloqueClic: false };
+
+const SEUIL_DEMARRAGE = 12;
+const ZONES_SANS_GLISSER = 'input, textarea, select, [contenteditable], .photo-strip, .chip-row, .quick-chips, details, .imm-input';
+
+function largeurGlisse() { return glisse.zone ? glisse.zone.getBoundingClientRect().width || window.innerWidth : window.innerWidth; }
+function seuilGlisse() { return Math.min(140, Math.max(80, largeurGlisse() * 0.3)); }
+
+// Sens permis par type : -1 gauche, 1 droite.
+const SENS_GLISSE = { retirer: [-1], reactiver: [1], fiche: [-1, 1], carte: [-1, 1] };
+
+function onGlisseDown(e) {
+  if (e.button != null && e.button !== 0) return;
+  if (glisse.pointeur != null) return;
+  const zone = e.target.closest && e.target.closest('[data-swipe]');
+  if (!zone || !root.contains(zone)) return;
+  if (e.target.closest(ZONES_SANS_GLISSER)) return;
+  const type = zone.dataset.swipe;
+  if (type === 'fiche' && (state.ficheLoading || !state.activeComponent)) return;
+  let els;
+  if (type === 'fiche') els = Array.from(zone.querySelectorAll(':scope > .hdr, :scope > .fiche-body'));
+  else if (type === 'carte') els = [zone];
+  else els = [zone.querySelector('.comp-row')].filter(Boolean);
+  if (!els.length) return;
+  Object.assign(glisse, { zone, type, els, x0: e.clientX, y0: e.clientY, t0: Date.now(), dx: 0, parti: false, pointeur: e.pointerId, seuilPasse: false });
+}
+
+function poserGlisse(dx, transition) {
+  const t = glisse.type;
+  const rot = t === 'carte' ? dx / 18 : 0;
+  for (const el of glisse.els) {
+    el.style.transition = transition || 'none';
+    el.style.transform = dx ? `translateX(${dx}px)${rot ? ` rotate(${rot}deg)` : ''}` : '';
+    if (t === 'fiche') el.style.opacity = String(Math.max(0.35, 1 - Math.abs(dx) / (largeurGlisse() * 1.2)));
+  }
+  const p = Math.min(1, Math.abs(dx) / seuilGlisse());
+  if (t === 'retirer' || t === 'reactiver') {
+    const fond = glisse.zone.querySelector('.swipe-fond');
+    if (fond) { fond.style.opacity = String(Math.min(1, p * 1.2)); fond.classList.toggle('pret', p >= 1); }
+  } else if (t === 'carte') {
+    const g = glisse.zone.querySelector('.tampon.garder'), r = glisse.zone.querySelector('.tampon.retirer');
+    if (g) g.style.opacity = dx > 0 ? String(p) : '0';
+    if (r) r.style.opacity = dx < 0 ? String(p) : '0';
+  }
+}
+
+function onGlisseMove(e) {
+  if (glisse.pointeur !== e.pointerId || !glisse.zone) return;
+  const dx = e.clientX - glisse.x0, dy = e.clientY - glisse.y0;
+  if (!glisse.parti) {
+    if (Math.abs(dy) > SEUIL_DEMARRAGE && Math.abs(dy) > Math.abs(dx)) { finGlisse(); return; }
+    if (Math.abs(dx) < SEUIL_DEMARRAGE || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+    glisse.parti = true;
+    glisse.zone.classList.add('en-glisse');
+    // Le champ en cours de saisie s'enregistre avant que la fiche ne parte.
+    if (glisse.type === 'fiche' && document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    try { glisse.zone.setPointerCapture(e.pointerId); } catch (err) { /* pas grave */ }
+  }
+  if (e.cancelable) e.preventDefault();
+  const sens = SENS_GLISSE[glisse.type] || [];
+  let d = dx;
+  // Dans un sens non permis, on résiste (élastique) au lieu de suivre le doigt.
+  if (!sens.includes(Math.sign(d))) d = d / 5;
+  glisse.dx = d;
+  const passe = Math.abs(d) >= seuilGlisse() && sens.includes(Math.sign(d));
+  if (passe && !glisse.seuilPasse && navigator.vibrate) { try { navigator.vibrate(12); } catch (err) { /* non supporté */ } }
+  glisse.seuilPasse = passe;
+  poserGlisse(d);
+}
+
+function onGlisseUp(e) {
+  if (glisse.pointeur !== e.pointerId) return;
+  if (!glisse.parti) { finGlisse(); return; }
+  glisse.bloqueClic = true;
+  setTimeout(() => { glisse.bloqueClic = false; }, 350);
+  const d = glisse.dx;
+  const sensD = Math.sign(d);
+  const vitesse = Math.abs(d) / Math.max(1, Date.now() - glisse.t0);
+  const permis = (SENS_GLISSE[glisse.type] || []).includes(sensD);
+  const valide = permis && e.type !== 'pointercancel' && (Math.abs(d) >= seuilGlisse() || (vitesse > 0.6 && Math.abs(d) > 50));
+  const { type, zone } = glisse;
+  const auBout = valide && type === 'fiche' && !voisineFiche(-sensD);
+  if (!valide || auBout) {
+    if (auBout) showToast(sensD < 0 ? 'Dernière composante de la liste' : 'Première composante de la liste');
+    poserGlisse(0, 'transform .22s ease, opacity .22s ease');
+    finGlisse();
+    return;
+  }
+  const sortie = sensD * (largeurGlisse() + 80);
+  poserGlisse(sortie, 'transform .2s ease-out, opacity .2s ease-out');
+  finGlisse();
+  setTimeout(() => validerGlisse(type, zone, sensD), 190);
+}
+
+function finGlisse() {
+  if (glisse.zone) glisse.zone.classList.remove('en-glisse');
+  Object.assign(glisse, { zone: null, type: null, els: [], pointeur: null, parti: false, dx: 0, seuilPasse: false });
+}
+
+function validerGlisse(type, zone, sens) {
+  const id = zone.dataset.id;
+  if (type === 'retirer') {
+    zone.style.height = zone.offsetHeight + 'px';
+    requestAnimationFrame(() => { zone.classList.add('replie'); zone.style.height = '0px'; });
+    setTimeout(() => setActif(id, false), 180);
+  } else if (type === 'reactiver') {
+    setActif(id, true);
+  } else if (type === 'fiche') {
+    // Comme une pile de cartes : vers la gauche, la suivante ; vers la droite, la précédente.
+    if (!ficheVoisine(-sens)) render();
+  } else if (type === 'carte') {
+    deciderCarte(zone.dataset.cle, sens > 0 ? 'garder' : 'retirer');
+  }
+}
+
+root.addEventListener('pointerdown', onGlisseDown);
+window.addEventListener('pointermove', onGlisseMove, { passive: false });
+window.addEventListener('pointerup', onGlisseUp);
+window.addEventListener('pointercancel', onGlisseUp);
+// Le clic qui suit un glissement n'ouvre rien.
+root.addEventListener('click', (e) => {
+  if (!glisse.bloqueClic) return;
+  glisse.bloqueClic = false;
+  e.stopPropagation();
+  e.preventDefault();
+}, true);
 
 root.addEventListener('click', onRootClick);
 root.addEventListener('input', onRootInput);
