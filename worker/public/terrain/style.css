@@ -438,6 +438,12 @@ input, textarea { font-family: var(--font-body); }
   width: 40px; height: 34px; border-radius: 9px; cursor: pointer;
 }
 .r-toggle.on { background: var(--ink); border-color: var(--ink); color: var(--orange); }
+/* Case à cocher sur la fiche (travaux majeurs reportés) */
+.check-row { display: flex; align-items: flex-start; gap: 11px; margin-top: 14px; padding: 12px 13px; border: 1.5px solid var(--ink-200); border-radius: 11px; background: #fff; cursor: pointer; }
+.check-row input { width: 20px; height: 20px; margin: 1px 0 0; flex-shrink: 0; accent-color: var(--orange); cursor: pointer; }
+.check-row .t { display: block; font-size: 14px; font-weight: 600; color: var(--ink); }
+.check-row .s { display: block; font-size: 12px; line-height: 1.45; color: var(--ink-500); margin-top: 3px; }
+.check-row:has(input:checked) { border-color: var(--orange); }
 .link-btn { border: none; background: none; padding: 0; cursor: pointer; font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--orange); }
 
 .rating-list { display: flex; flex-direction: column; gap: 7px; }
