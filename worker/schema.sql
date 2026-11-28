@@ -135,3 +135,31 @@ CREATE TABLE redactions (
 
 CREATE INDEX idx_redactions_banque    ON redactions(company_id, valide, uniformat_code);
 CREATE INDEX idx_redactions_component ON redactions(component_id);
+
+-- Documents remis par le conseil d'administration du syndicat, déposés à la
+-- console bureau. Chacun est lu une seule fois par le modèle : catégorie,
+-- résumé et faits (JSON) sont conservés ici et réinjectés dans la rédaction
+-- des composantes concernées. Le fichier lui-même est en R2 (r2_key).
+-- Créée au premier usage par le worker si la base ne l'a pas encore.
+CREATE TABLE dossier_documents (
+  id            TEXT PRIMARY KEY,
+  dossier_id    TEXT NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+  company_id    TEXT NOT NULL REFERENCES companies(id),
+  r2_key        TEXT NOT NULL,
+  filename      TEXT NOT NULL,
+  content_type  TEXT,
+  size          INTEGER,
+  categorie     TEXT,                          -- clé de CATEGORIES_DOCUMENTS
+  categorie_manuelle INTEGER NOT NULL DEFAULT 0, -- 1 = choisie par l'ingénieur, jamais écrasée par l'IA
+  titre         TEXT,
+  date_document TEXT,
+  resume        TEXT,
+  faits         TEXT,                          -- JSON : [{ texte, uniformat, cat, annee, mots }]
+  statut        TEXT NOT NULL DEFAULT 'en_attente', -- en_attente | analyse | erreur
+  erreur        TEXT,
+  uploaded_by   TEXT REFERENCES users(id),
+  created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  analysed_at   TEXT
+);
+
+CREATE INDEX idx_dossier_documents_dossier ON dossier_documents(dossier_id);

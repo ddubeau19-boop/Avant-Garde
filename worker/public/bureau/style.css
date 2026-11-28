@@ -599,3 +599,40 @@ button { font-family: inherit; }
 .exec-cell.right { text-align: right; }
 .exec-cell.mono { font-family: var(--font-mono); }
 .exec-row.negative .exec-cell.mono.right:last-child { color: var(--accent-press); font-weight: 700; }
+
+/* ---------- Documents du conseil d'administration ---------- */
+.doc-drop { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 16px; padding: 22px 18px; border: 1.5px dashed var(--ink-300); border-radius: 12px; background: var(--ink-050); text-align: center; cursor: pointer; transition: border-color .15s, background .15s; }
+.doc-drop:hover, .doc-drop.drag { border-color: var(--orange); background: var(--orange-wash); }
+.doc-drop > svg { width: 26px; height: 26px; color: var(--accent-press); }
+.doc-drop-t { font-weight: 600; font-size: 13.5px; color: var(--ink-800); }
+.doc-drop-s { font-size: 12px; color: var(--ink-500); max-width: 560px; line-height: 1.45; }
+.doc-row { border: 1px solid var(--line-soft); border-radius: 10px; margin-top: 10px; background: var(--paper); }
+.doc-row.open { border-color: var(--ink-200); }
+.doc-row.pending { opacity: .75; }
+.doc-main { display: flex; align-items: center; gap: 12px; padding: 10px 12px; flex-wrap: wrap; }
+.doc-icon { width: 32px; height: 32px; border-radius: 8px; background: var(--ink-100); color: var(--ink-700); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.doc-icon svg { width: 16px; height: 16px; }
+.doc-title-btn { flex: 1; min-width: 180px; background: none; border: none; padding: 0; text-align: left; cursor: pointer; font-family: inherit; }
+.doc-title { font-weight: 600; font-size: 13px; color: var(--ink-900); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.doc-sub { font-size: 11.5px; color: var(--ink-500); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.doc-cat { font-family: inherit; font-size: 12px; padding: 6px 8px; border: 1px solid var(--ink-200); border-radius: 7px; background: var(--paper); color: var(--ink-800); max-width: 260px; }
+.doc-cat:focus { outline: none; border-color: var(--orange); }
+.doc-status { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; padding: 4px 9px; border-radius: 999px; background: var(--ink-100); color: var(--ink-600); white-space: nowrap; }
+.doc-status svg { width: 12px; height: 12px; }
+.doc-status.ok { background: var(--green-wash); color: var(--green); }
+.doc-status.err { background: var(--orange-wash); color: var(--accent-press); }
+.doc-status.busy { background: var(--orange-wash); color: var(--accent-press); }
+.doc-actions { display: flex; gap: 4px; }
+.icon-btn.sm { width: 30px; height: 30px; }
+.icon-btn.sm svg { width: 14px; height: 14px; }
+.doc-detail { padding: 2px 14px 14px 56px; border-top: 1px solid var(--line-soft); }
+.doc-resume { font-size: 12.5px; color: var(--ink-700); line-height: 1.5; margin: 10px 0 0; }
+.doc-err { margin-top: 10px; font-size: 12px; color: var(--accent-press); }
+.doc-empty { margin-top: 10px; font-size: 12px; color: var(--ink-400); }
+.doc-faits-head { margin-top: 12px; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-500); }
+.doc-faits { list-style: none; margin: 6px 0 0; padding: 0; }
+.doc-faits li { display: flex; align-items: baseline; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line-soft); font-size: 12.5px; color: var(--ink-800); line-height: 1.45; }
+.doc-faits li > span:not(.doc-annee):not(.doc-code) { flex: 1; }
+.doc-annee { font-family: var(--font-mono); font-size: 11px; font-weight: 700; color: var(--accent-press); flex-shrink: 0; }
+.doc-code { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-500); background: var(--ink-100); padding: 1px 6px; border-radius: 5px; flex-shrink: 0; }
+@media (max-width: 720px) { .doc-detail { padding-left: 14px; } .doc-cat { max-width: 100%; flex: 1; } }
