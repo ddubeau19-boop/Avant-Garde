@@ -347,7 +347,7 @@ const IMM_ENTRETIENS = [
 const fmtCAD = new Intl.NumberFormat('fr-CA', { style: 'currency', currency: 'CAD', maximumFractionDigits: 0 });
 
 const state = {
-  screen: 'loading', // loading | login | dossiers | accueil | immeuble | liste | fiche | synthese
+  screen: 'loading', // loading | login | dossiers | accueil | immeuble | liste | fiche | synthese | relecture
   token: null,
   user: null,
   online: navigator.onLine,
@@ -390,9 +390,15 @@ const state = {
   analyzing: false,
   aiResult: null,
 
-  recording: false,
-  speechSupported: !!(window.SpeechRecognition || window.webkitSpeechRecognition),
-  noteDraft: '',
+  // Fiche en trois onglets
+  ficheTab: 'constat',   // constat | etude | carnet
+  dictee: null,          // { target, final, interim, recording, paused, processing, seconds, typed }
+  lastDictee: null,      // { seconds, champs } : dernière dictée traitée pour la composante
+  editField: null,       // { field, label, draft, busy, undo[] } : éditeur plein écran
+  banque: {},            // 'id|champ' -> { loading, items[] } : formulations de la firme
+  compTaches: null,      // { id, loading, taches[], suggestions[] } : carnet de la composante
+  tacheDraft: null,      // { nom } : ajout d'une tâche libre en cours
+  relectureFiltre: 'a_valider',
 
   batiment: {},          // contenu de dossiers.batiment_info
 
@@ -674,14 +680,17 @@ async function openFiche(id) {
   closePhotoPicker();
   state.quickRateId = null;
   state.activeId = id; state.screen = 'fiche'; state.aiResult = null;
-  state.analyzing = false; state.recording = false; state.noteDraft = '';
+  state.analyzing = false;
+  if (state.dictee) stopRecognition();
+  state.ficheTab = 'constat'; state.dictee = null; state.editField = null; state.lastDictee = null;
+  state.compTaches = null; state.tacheDraft = null;
   state.ficheLoading = true; state.activeComponent = null; state.error = null;
   state.attrKeyDraft = ''; state.attrValDraft = ''; state.facetsOpen = false;
   render();
   try {
     const comp = await apiJson(`/api/components/${id}`);
     state.activeComponent = comp;
-    state.facetsOpen = !!(comp.position || comp.emplacement || comp.variante);
+    state.facetsOpen = false;
     state.ficheLoading = false;
     render();
     loadPhotoBlobs(comp.photos || []);
@@ -992,67 +1001,499 @@ async function applyAi() {
   if (typeof r.consequences === 'string' && r.consequences.trim()) patch.consequences = r.consequences.trim();
   if (typeof r.costEstimate === 'number' && !isNaN(r.costEstimate)) patch.replacement_cost = Math.round(r.costEstimate);
   if (!Object.keys(patch).length) { state.aiResult = null; showToast('Rien à appliquer.'); return; }
+  // Les textes de l'IA sont des propositions : l'ingénieur les valide à l'onglet Étude.
+  const st = compStatuts(state.activeComponent);
+  ['observation', 'cause_possible', 'delai_suggere', 'consequences'].forEach(f => { if (patch[f]) st[f] = 'propose'; });
+  patch.statuts = JSON.stringify(st);
   applyComponentPatch(state.activeId, patch);
   state.aiResult = null;
   render();
   try { await patchComponent(state.activeId, patch); } catch (e) { /* error already surfaced */ }
 }
 
-/* ---------- voice note ---------- */
+/* ---------- Fiche en trois onglets : Constat · Étude · Carnet ---------- */
+
+// Les quatre sections de l'étude rédigées sur le terrain.
+const ETUDE_CHAMPS = [
+  { field: 'observation',    label: 'Observation',    placeholder: 'Ce qui est constaté sur place…', banque: true },
+  { field: 'cause_possible', label: 'Cause possible', placeholder: 'Origine probable du constat…',   banque: true },
+  { field: 'delai_suggere',  label: 'Délai suggéré',  placeholder: '',                               banque: false },
+  { field: 'consequences',   label: 'Conséquences',   placeholder: 'Si rien n’est fait…',            banque: true },
+];
+
+const DELAIS_LIBELLES = {
+  'à court terme': 'À court terme',
+  'dans les 5 ans': 'Dans les 5 ans',
+  'à planifier': 'À planifier',
+  'aucun suivi particulier': 'Aucun suivi',
+};
+
+const FREQUENCES = [
+  { mois: 6, libelle: '2 fois par année' },
+  { mois: 12, libelle: 'Chaque année' },
+  { mois: 24, libelle: 'Aux 2 ans' },
+  { mois: 36, libelle: 'Aux 3 ans' },
+  { mois: 60, libelle: 'Aux 5 ans' },
+  { mois: 120, libelle: 'Aux 10 ans' },
+];
+
+function libelleFrequence(mois) {
+  const f = FREQUENCES.find(x => x.mois === Number(mois));
+  if (f) return f.libelle;
+  const n = Number(mois);
+  if (!n) return 'Au besoin';
+  return n % 12 === 0 ? `Aux ${n / 12} ans` : `Aux ${n} mois`;
+}
+
+function fmtEcheance(s) {
+  const m = /^(\d{4})(?:-(\d{2}))?/.exec(String(s || ''));
+  if (!m) return '';
+  if (!m[2]) return m[1];
+  const mois = ['JANV.', 'FÉVR.', 'MARS', 'AVR.', 'MAI', 'JUIN', 'JUIL.', 'AOÛT', 'SEPT.', 'OCT.', 'NOV.', 'DÉC.'][Number(m[2]) - 1] || '';
+  return `${mois} ${m[1]}`;
+}
+
+function echeanceEnRetard(s) {
+  const m = /^(\d{4})(?:-(\d{2}))?/.exec(String(s || ''));
+  if (!m) return false;
+  const now = new Date();
+  const y = Number(m[1]), mo = m[2] ? Number(m[2]) : 12;
+  return y < now.getFullYear() || (y === now.getFullYear() && mo < now.getMonth() + 1);
+}
+
+function compStatuts(c) {
+  return parseJsonObject(c && c.statuts);
+}
+
+// Statut affiché d'une section : vide, proposée (par l'IA ou la banque) ou validée.
+function etatSection(c, field) {
+  const v = c && c[field];
+  if (v == null || String(v).trim() === '') return 'vide';
+  return compStatuts(c)[field] === 'valide' ? 'valide' : 'propose';
+}
+
+function etudeCompte(c) {
+  return ETUDE_CHAMPS.filter(f => etatSection(c, f.field) === 'valide').length;
+}
+
+function carnetCompte(c) {
+  return [c.install_year, c.useful_life_years, c.replacement_cost].filter(v => v != null && v !== '').length;
+}
+
+// Enregistre valeur et statut ensemble. statut : 'propose' | 'valide' | null (retire).
+function saveSection(field, value, statut) {
+  const c = state.activeComponent;
+  if (!c) return;
+  const st = compStatuts(c);
+  if (statut) st[field] = statut; else delete st[field];
+  const patch = { statuts: Object.keys(st).length ? JSON.stringify(st) : null };
+  if (value !== undefined) patch[field] = value === '' ? null : value;
+  if (!state.online) { showToast('Hors connexion : modification non enregistrée.'); return; }
+  applyComponentPatch(c.id, patch);
+  setSaveStatus('ficheStatus', 'Enregistrement…');
+  patchComponent(c.id, patch).then(() => setSaveStatus('ficheStatus', 'Enregistré')).catch(() => setSaveStatus('ficheStatus', ''));
+}
+
+function validerSection(field) {
+  const c = state.activeComponent;
+  if (!c || etatSection(c, field) === 'vide') return;
+  saveSection(field, undefined, 'valide');
+  render();
+}
+
+function setFicheTab(tab) {
+  state.ficheTab = tab;
+  if (tab === 'etude') loadSuggestionsBanque();
+  if (tab === 'carnet') loadCompTaches();
+  window.scrollTo(0, 0);
+  render();
+}
+
+// Formulations déjà employées par la firme pour les sections vides.
+async function loadSuggestionsBanque() {
+  const c = state.activeComponent;
+  if (!c || !state.online) return;
+  for (const f of ETUDE_CHAMPS) {
+    if (!f.banque || etatSection(c, f.field) !== 'vide') continue;
+    const key = c.id + '|' + f.field;
+    if (state.banque[key]) continue;
+    state.banque[key] = { loading: true, items: [] };
+    try {
+      const data = await apiJson(`/api/components/${c.id}/suggestions?champ=${f.field}`);
+      state.banque[key] = { loading: false, items: (data && data.suggestions) || [] };
+    } catch (e) {
+      state.banque[key] = { loading: false, items: [] };
+    }
+    if (state.screen === 'fiche') render();
+  }
+}
+
+/* ---------- Dictée du constat ---------- */
 
 let recognition = null;
+let dicteeTimer = null;
 
-function toggleVoice() {
-  if (!state.speechSupported || !state.activeId) return;
-  if (state.recording) {
-    if (recognition) { try { recognition.stop(); } catch (e) {} }
-    return;
-  }
-  if (!state.online) { showToast('Micro indisponible hors connexion.'); return; }
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+function speechCtor() {
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+// target : null = constat complet (réparti par l'IA) · sinon le champ en édition.
+function openDictee(target) {
+  if (!state.activeId) return;
+  if (!state.online) { showToast('Dictée indisponible hors connexion.'); return; }
+  state.dictee = { target: target || null, final: '', interim: '', recording: false, paused: false, processing: false, seconds: 0, typed: '' };
+  render();
+  if (speechCtor()) startRecognition();
+}
+
+function startRecognition() {
+  const SR = speechCtor();
+  const d = state.dictee;
+  if (!SR || !d) return;
   recognition = new SR();
   recognition.lang = 'fr-CA';
-  recognition.interimResults = false;
+  recognition.interimResults = true;
+  recognition.continuous = true;
   recognition.maxAlternatives = 1;
-  let transcript = '';
   recognition.onresult = (e) => {
-    for (let i = 0; i < e.results.length; i++) transcript += e.results[i][0].transcript + ' ';
+    if (!state.dictee) return;
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const txt = e.results[i][0].transcript;
+      if (e.results[i].isFinal) state.dictee.final += (state.dictee.final ? ' ' : '') + txt.trim();
+      else interim += txt;
+    }
+    state.dictee.interim = interim;
+    paintDictee();
   };
-  recognition.onerror = () => {
-    state.recording = false;
-    state.error = 'La reconnaissance vocale a échoué. Réessayez.';
+  recognition.onerror = (ev) => {
+    if (!state.dictee) return;
+    if (ev && ev.error === 'no-speech') return;
+    state.dictee.recording = false;
+    state.error = 'La reconnaissance vocale a échoué. Vous pouvez écrire votre constat.';
     render();
   };
   recognition.onend = () => {
-    state.recording = false; render();
-    const t = transcript.trim();
-    if (t) submitTranscript(t);
+    if (!state.dictee) return;
+    // Chrome coupe la reconnaissance après un silence : on relance tant que
+    // l'ingénieur n'a pas arrêté ou mis en pause.
+    if (state.dictee.recording && !state.dictee.paused) {
+      try { recognition.start(); return; } catch (e) { /* relance impossible */ }
+    }
+    state.dictee.recording = false;
+    render();
   };
-  state.recording = true; state.error = null; render();
-  try { recognition.start(); } catch (e) { state.recording = false; render(); }
-}
-
-async function submitTranscript(transcript) {
   try {
-    const data = await apiJson(`/api/components/${state.activeId}/structure-note`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ transcript }),
-    });
-    applyComponentPatch(state.activeId, { note: data.note });
+    recognition.start();
+    d.recording = true; d.paused = false;
+    clearInterval(dicteeTimer);
+    dicteeTimer = setInterval(() => {
+      if (!state.dictee) { clearInterval(dicteeTimer); return; }
+      if (state.dictee.recording && !state.dictee.paused) { state.dictee.seconds++; paintDictee(); }
+    }, 1000);
   } catch (e) {
-    if (e.message !== 'SESSION_EXPIRED') state.error = friendlyError(e);
+    d.recording = false;
   }
   render();
 }
 
-function onNoteFallbackSend() {
-  const val = (state.noteDraft || '').trim();
-  if (!val) return;
-  if (!state.online) { showToast('Hors connexion : impossible d’envoyer la note.'); return; }
-  state.noteDraft = '';
+function stopRecognition() {
+  if (state.dictee) state.dictee.recording = false;
+  if (recognition) { try { recognition.stop(); } catch (e) {} }
+  clearInterval(dicteeTimer);
+}
+
+function pauseDictee() {
+  const d = state.dictee;
+  if (!d) return;
+  if (d.paused) { d.paused = false; startRecognition(); return; }
+  d.paused = true;
+  if (recognition) { try { recognition.stop(); } catch (e) {} }
   render();
-  submitTranscript(val);
+}
+
+function cancelDictee() {
+  stopRecognition();
+  state.dictee = null;
+  render();
+}
+
+// Mise à jour du texte en direct sans re-rendre tout l'écran.
+function paintDictee() {
+  const d = state.dictee;
+  if (!d) return;
+  const el = document.getElementById('dicteeText');
+  if (el) el.innerHTML = dicteeTexteHtml(d);
+  const t = document.getElementById('dicteeTime');
+  if (t) t.textContent = fmtDuree(d.seconds);
+}
+
+function fmtDuree(s) {
+  const m = Math.floor(s / 60), r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+async function finishDictee() {
+  const d = state.dictee;
+  if (!d) return;
+  stopRecognition();
+  const transcript = (speechCtor() ? `${d.final} ${d.interim}` : d.typed).trim();
+  if (!transcript) { showToast('Rien n’a été dicté.'); state.dictee = null; render(); return; }
+  if (d.target) {
+    // Dictée dans l'éditeur : le texte s'ajoute au brouillon.
+    if (state.editField) state.editField.draft = (state.editField.draft ? state.editField.draft.trim() + ' ' : '') + transcript;
+    state.dictee = null;
+    render();
+    return;
+  }
+  d.processing = true; render();
+  const id = state.activeId;
+  try {
+    const p = await apiJson(`/api/components/${id}/dictee`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ transcript }),
+    });
+    const c = state.activeComponent;
+    if (!c || c.id !== id) { state.dictee = null; return; }
+    const st = compStatuts(c);
+    const patch = { note: transcript };
+    let n = 0;
+    for (const f of ETUDE_CHAMPS) {
+      const v = p && typeof p[f.field] === 'string' ? p[f.field].trim() : '';
+      if (!v) continue;
+      // Une section déjà validée par l'ingénieur n'est jamais écrasée par la dictée.
+      if (st[f.field] === 'valide' && c[f.field]) continue;
+      patch[f.field] = v; st[f.field] = 'propose'; n++;
+    }
+    if (p && p.install_year && c.install_year == null) patch.install_year = p.install_year;
+    if (p && p.qty && (c.qty == null || c.qty === '' || c.qty === '—')) patch.qty = p.qty;
+    patch.statuts = JSON.stringify(st);
+    applyComponentPatch(id, patch);
+    await patchComponent(id, patch);
+    const taches = (p && Array.isArray(p.taches)) ? p.taches : [];
+    for (const t of taches) {
+      try {
+        await apiJson(`/api/dossiers/${state.dossier.id}/taches`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ component_id: id, nom: t.nom, frequence_mois: t.frequence_mois, source: 'terrain' }),
+        });
+      } catch (e) { /* une tâche refusée ne bloque pas la dictée */ }
+    }
+    state.compTaches = null;
+    state.dictee = null;
+    state.lastDictee = { seconds: d.seconds, champs: n, source: p && p.source };
+    state.ficheTab = 'etude';
+    window.scrollTo(0, 0);
+    render();
+    loadSuggestionsBanque();
+    if (!n) showToast('Aucune section modifiée : les sections concernées sont déjà validées.');
+    else if (p && p.source === 'brut') showToast('IA indisponible : la dictée a été placée dans l’observation.');
+  } catch (e) {
+    if (state.dictee) state.dictee.processing = false;
+    if (e.message !== 'SESSION_EXPIRED') state.error = friendlyError(e);
+    render();
+  }
+}
+
+/* ---------- Édition plein écran d'une section ---------- */
+
+function openEditor(field) {
+  const c = state.activeComponent;
+  if (!c) return;
+  const f = ETUDE_CHAMPS.find(x => x.field === field);
+  if (!f) return;
+  state.editField = { field, label: f.label, draft: c[field] || '', busy: null, undo: [] };
+  render();
+  const el = document.getElementById('editorText');
+  if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  const key = c.id + '|' + field;
+  if (f.banque && !state.banque[key] && state.online) {
+    state.banque[key] = { loading: true, items: [] };
+    apiJson(`/api/components/${c.id}/suggestions?champ=${field}`)
+      .then(data => { state.banque[key] = { loading: false, items: (data && data.suggestions) || [] }; render(); })
+      .catch(() => { state.banque[key] = { loading: false, items: [] }; render(); });
+  }
+}
+
+function closeEditor() {
+  state.editField = null;
+  render();
+}
+
+function editorSave() {
+  const e = state.editField;
+  if (!e) return;
+  const v = String(e.draft || '').trim();
+  saveSection(e.field, v, v ? 'valide' : null);
+  state.editField = null;
+  render();
+}
+
+function editorUndo() {
+  const e = state.editField;
+  if (!e || !e.undo.length) return;
+  e.draft = e.undo.pop();
+  render();
+}
+
+function editorUseBanque(i) {
+  const e = state.editField;
+  const c = state.activeComponent;
+  if (!e || !c) return;
+  const b = state.banque[c.id + '|' + e.field];
+  const s = b && b.items[i];
+  if (!s) return;
+  e.undo.push(e.draft);
+  e.draft = s.texte;
+  render();
+}
+
+async function editorReformuler(mode) {
+  const e = state.editField;
+  if (!e || e.busy) return;
+  const texte = String(e.draft || '').trim();
+  if (!texte) { showToast('Écrivez ou dictez d’abord un texte.'); return; }
+  if (!state.online) { showToast('Retouche indisponible hors connexion.'); return; }
+  e.busy = mode; render();
+  try {
+    const r = await apiJson(`/api/components/${state.activeId}/reformuler`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ texte, mode }),
+    });
+    if (state.editField === e) {
+      if (r && r.source === 'inchange') showToast('IA indisponible : texte inchangé.');
+      else if (r && r.texte) { e.undo.push(e.draft); e.draft = r.texte; }
+    }
+  } catch (err) {
+    if (err.message !== 'SESSION_EXPIRED') state.error = friendlyError(err);
+  }
+  e.busy = null;
+  render();
+}
+
+// Formulation de la banque ajoutée directement depuis la carte de l'onglet Étude.
+function useBanqueDirect(field, i) {
+  const c = state.activeComponent;
+  if (!c) return;
+  const b = state.banque[c.id + '|' + field];
+  const s = b && b.items[i];
+  if (!s) return;
+  saveSection(field, s.texte, 'propose');
+  render();
+}
+
+/* ---------- Carnet : tâches d'entretien de la composante ---------- */
+
+async function loadCompTaches(force) {
+  const c = state.activeComponent;
+  if (!c || !state.online) return;
+  if (state.compTaches && state.compTaches.id === c.id && !force) return;
+  state.compTaches = { id: c.id, loading: true, taches: [], suggestions: [] };
+  render();
+  try {
+    const data = await apiJson(`/api/components/${c.id}/taches`);
+    if (!state.activeComponent || state.activeComponent.id !== c.id) return;
+    state.compTaches = { id: c.id, loading: false, taches: (data && data.taches) || [], suggestions: (data && data.suggestions) || [] };
+  } catch (e) {
+    state.compTaches = { id: c.id, loading: false, taches: [], suggestions: [], error: true };
+  }
+  render();
+}
+
+async function addTache(body) {
+  const c = state.activeComponent;
+  if (!c || !state.dossier) return;
+  if (!state.online) { showToast('Hors connexion : tâche non enregistrée.'); return; }
+  try {
+    await apiJson(`/api/dossiers/${state.dossier.id}/taches`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({ component_id: c.id, source: 'terrain', statut: 'confirmee' }, body)),
+    });
+    state.tacheDraft = null;
+    await loadCompTaches(true);
+    showToast('Tâche ajoutée au carnet');
+  } catch (e) {
+    if (e.message !== 'SESSION_EXPIRED') { state.error = friendlyError(e); render(); }
+  }
+}
+
+function addTacheSuggeree(i) {
+  const t = state.compTaches && state.compTaches.suggestions[i];
+  if (!t) return;
+  addTache({ nom: t.nom, frequence_mois: t.frequence_mois, saison: t.saison || null });
+}
+
+async function patchTache(id, patch) {
+  try {
+    await apiJson(`/api/taches/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
+    await loadCompTaches(true);
+  } catch (e) {
+    if (e.message !== 'SESSION_EXPIRED') { state.error = friendlyError(e); render(); }
+  }
+}
+
+async function deleteTache(id) {
+  try {
+    await apiJson(`/api/taches/${id}`, { method: 'DELETE' });
+    await loadCompTaches(true);
+  } catch (e) {
+    if (e.message !== 'SESSION_EXPIRED') { state.error = friendlyError(e); render(); }
+  }
+}
+
+function submitTacheDraft() {
+  const d = state.tacheDraft;
+  if (!d) return;
+  const nomEl = document.getElementById('tacheNom');
+  const freqEl = document.getElementById('tacheFreq');
+  const nom = (nomEl ? nomEl.value : d.nom || '').trim();
+  if (!nom) { showToast('Nommez la tâche.'); return; }
+  addTache({ nom, frequence_mois: freqEl && freqEl.value ? Number(freqEl.value) : null });
+}
+
+function stepLife(delta) {
+  const c = state.activeComponent;
+  if (!c) return;
+  const cur = toInt(c.useful_life_years) || 0;
+  const next = Math.max(1, cur + delta);
+  if (saveCompField('useful_life_years', next, { force: true })) render();
+}
+
+/* ---------- Relecture de l'étude ---------- */
+
+function relectureEtat(c) {
+  const etats = ETUDE_CHAMPS.map(f => etatSection(c, f.field));
+  if (etatSection(c, 'observation') === 'vide' || etatSection(c, 'delai_suggere') === 'vide') return 'incomplet';
+  if (etats.some(e => e === 'propose')) return 'a_valider';
+  return 'valide';
+}
+
+function texteApercu(c) {
+  const r = ratingInfo(c.rating);
+  const bits = [];
+  const obs = String(c.observation || '').trim();
+  const cause = String(c.cause_possible || '').trim();
+  const delai = String(c.delai_suggere || '').trim();
+  const cons = String(c.consequences || '').trim();
+  const point = s => /[.!?]$/.test(s) ? s : s + '.';
+  if (obs) bits.push(point(obs));
+  if (cause) bits.push(point(cause));
+  if (delai) bits.push(delai === 'aucun suivi particulier' ? 'Aucun suivi particulier n’est requis.' : `Intervention recommandée ${delai}.`);
+  if (cons) bits.push(point(cons));
+  return { titre: `${c.name}${r ? ' — ' + r.label.toLowerCase() : ''}.`, corps: bits.join(' '), manque: !cons ? 'Conséquences à compléter' : null };
+}
+
+function validerToutComposante(id) {
+  const c = state.components.find(x => x.id === id);
+  if (!c) return;
+  const st = compStatuts(c);
+  ETUDE_CHAMPS.forEach(f => { if (etatSection(c, f.field) !== 'vide') st[f.field] = 'valide'; });
+  const patch = { statuts: JSON.stringify(st) };
+  applyComponentPatch(id, patch);
+  render();
+  patchComponent(id, patch).catch(() => {});
+}
+
+function openFicheTab(id, tab) {
+  openFiche(id).then(() => setFicheTab(tab));
 }
 
 async function saveFiche() {
@@ -1382,6 +1823,7 @@ function bodyForScreen() {
     case 'liste': return listeHtml();
     case 'fiche': return ficheHtml();
     case 'synthese': return syntheseHtml();
+    case 'relecture': return relectureHtml();
     case 'loading':
     default: return loadingHtml();
   }
@@ -1788,33 +2230,6 @@ function photoPickerHtml() {
 
 /* ---------- Fiche composante ---------- */
 
-function ratingListHtml(c) {
-  const naOn = c.rating == null && (!!state.naChosen[c.id] || !!c.done);
-  const opts = RATINGS.map(r => {
-    const on = c.rating === r.v;
-    return `<button class="rating-opt ${on ? 'on' : ''}" data-action="set-rating" data-rating="${r.v}"
-      style="${on ? `border-color:${r.color};background:${r.bg}` : ''}">
-      <span class="num" style="background:${on ? r.color : 'var(--ink-100)'};color:${on ? '#fff' : 'var(--ink-500)'}">${r.v}</span>
-      <span class="lbl" style="${on ? `color:${r.color}` : ''}">${esc(r.label)}</span>
-      ${on ? `<i data-lucide="check" style="color:${r.color}"></i>` : ''}
-    </button>`;
-  }).join('');
-  const na = `<button class="rating-opt ${naOn ? 'on' : ''}" data-action="set-rating" data-rating="na"
-      style="${naOn ? `border-color:${RATING_NA.color};background:${RATING_NA.bg}` : ''}">
-      <span class="num" style="background:${naOn ? RATING_NA.color : 'var(--ink-100)'};color:${naOn ? '#fff' : 'var(--ink-500)'}">na</span>
-      <span class="lbl">${esc(RATING_NA.label)}</span>
-      ${naOn ? `<i data-lucide="check"></i>` : ''}
-    </button>`;
-  return `<div class="rating-list">${opts}${na}</div>`;
-}
-
-function obsFieldHtml(id, role, field, label, value, placeholder) {
-  return `<div class="obs-field">
-    <label for="${id}">${esc(label)}</label>
-    <textarea id="${id}" data-role="${role}" data-field="${esc(field)}" placeholder="${esc(placeholder)}" rows="3">${esc(value || '')}</textarea>
-  </div>`;
-}
-
 function facetsHtml(c) {
   const posHtml = POSITIONS.map(p => `<button class="seg-btn ${c.position === p.v ? 'on' : ''}" data-action="set-facet" data-field="position" data-val="${p.v}"><b>${p.v}</b><span>${esc(p.label)}</span></button>`).join('');
   const empHtml = EMPLACEMENTS.map(p => `<button class="seg-btn ${c.emplacement === p.v ? 'on' : ''}" data-action="set-facet" data-field="emplacement" data-val="${p.v}">${esc(p.label)}</button>`).join('');
@@ -1879,132 +2294,406 @@ function attributsHtml(c) {
     </div>`;
 }
 
-function ficheHtml() {
-  if (state.ficheLoading || !state.activeComponent) return `<div class="scr-fiche">${loadingHtml()}</div>`;
-  const c = state.activeComponent;
+/* ---------- Fiche composante : rendu en trois onglets ---------- */
+
+const ICON_CHECK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+
+function ficheScopePosition(c) {
+  const scope = state.zone ? scopeComponents() : state.components;
+  const i = scope.findIndex(x => x.id === c.id);
+  return i >= 0 ? `${i + 1} / ${scope.length}` : '';
+}
+
+function ficheHeaderHtml(c) {
   const info = catInfo(c.cat);
-  const photos = c.photos || [];
-
-  const photoThumbsHtml = photos.map(p => {
-    const url = state.photoBlobUrls[p.id];
-    return `<div class="photo-thumb ${url ? '' : 'loading'}">${url ? `<img src="${url}" alt="">` : `<i data-lucide="loader-2"></i>`}${url ? `<div class="tag">${esc(p.tag || '')}</div>` : ''}</div>`;
-  }).join('');
-
-  const aiCardHtml = state.aiResult ? aiResultHtml(state.aiResult, c) : '';
-
-  const micSection = state.speechSupported ? `
-    <button class="mic-btn ${state.recording ? 'rec' : ''}" data-action="toggle-voice" ${!state.online ? 'disabled' : ''}>
-      <i data-lucide="mic" class="${state.recording ? 'pulse' : ''}"></i>${state.recording ? 'Écoute… touchez pour arrêter' : 'Dicter une note'}
-    </button>` : `
-    <div class="note-fallback">
-      <textarea id="noteFallbackText" data-role="note-fallback-text" placeholder="Reconnaissance vocale indisponible sur cet appareil. Écrivez votre note ici…">${esc(state.noteDraft)}</textarea>
-      <button class="send" data-action="note-fallback-send" ${!state.online ? 'disabled' : ''}>Envoyer la note</button>
-    </div>`;
-
-  const noteCard = c.note ? `<div class="note-card"><div class="note-card-hdr"><i data-lucide="sparkles"></i><span>Note structurée</span></div><div class="note-card-body">${esc(c.note)}</div></div>` : '';
-
-  const delaiChips = DELAIS.map(d => `<button class="quick-chip ${c.delai_suggere === d ? 'on' : ''}" data-action="pick-delai" data-val="${esc(d)}">${esc(d)}</button>`).join('');
-
-  const rep = replacementYear(c);
-  const repSub = rep
-    ? (rep.delta > 1 ? `dans ${rep.delta} ans` : rep.delta === 1 ? "l'an prochain" : rep.delta === 0 ? 'cette année' : `échu depuis ${Math.abs(rep.delta)} an${Math.abs(rep.delta) > 1 ? 's' : ''}`)
-    : 'Renseignez l’année et la durée de vie utile';
-
+  const r = ratingInfo(c.rating);
+  const pos = ficheScopePosition(c);
+  const z = zoneInfo(state.zone);
+  const eCount = etudeCompte(c), kCount = carnetCompte(c);
+  const constatFait = c.rating != null || !!state.naChosen[c.id] || !!c.done;
+  const tab = (key, label, badge) => `<button class="ft-tab ${state.ficheTab === key ? 'on' : ''}" data-action="fiche-tab" data-tab="${key}" role="tab" aria-selected="${state.ficheTab === key}">${label}${badge}</button>`;
   return `
-  <div class="scr-fiche">
-    <div class="hdr">
+    <div class="hdr fiche-hdr">
       <div class="hdr-row">
-        <button class="hdr-back" data-action="go-liste"><i data-lucide="chevron-left"></i>Composantes</button>
-        <span class="save-status" id="ficheStatus"></span>
+        <button class="hdr-back" data-action="go-liste"><i data-lucide="chevron-left"></i>${esc(z ? z.short : 'Composantes')}</button>
+        <div class="hdr-right">
+          <span class="save-status" id="ficheStatus"></span>
+          ${pos ? `<span class="pos-chip">${esc(pos)}</span>` : ''}
+        </div>
       </div>
       <div class="tag-row">
-        <span class="cat-tag">${esc(info.label)}</span>
-        ${c.uniformat_code ? `<span class="code-tag">${esc(c.uniformat_code)}</span>` : ''}
+        <span class="fiche-eyebrow">${esc(info.pill)}${c.uniformat_code ? ' · ' + esc(c.uniformat_code) : ''}</span>
+        ${r && state.ficheTab !== 'constat' ? `<span class="cote-chip" style="background:${r.bg}">COTE ${r.v}</span>` : ''}
       </div>
       <h2 class="fiche-title">${esc(c.name)}</h2>
-    </div>
-    <div class="fiche-body">
-      <div class="section-lbl">Photos (${photos.length})</div>
+      <div class="ft-tabs" role="tablist" aria-label="Étapes de la fiche">
+        ${tab('constat', 'Constat', constatFait ? `<span class="ft-ok">${ICON_CHECK}</span>` : '<span class="ft-dot"></span>')}
+        ${tab('etude', 'Étude', eCount === 4 ? `<span class="ft-ok">${ICON_CHECK}</span>` : `<span class="ft-n">${eCount}/4</span>`)}
+        ${tab('carnet', 'Carnet', kCount === 3 ? `<span class="ft-ok">${ICON_CHECK}</span>` : `<span class="ft-n">${kCount}/3</span>`)}
+      </div>
+    </div>`;
+}
+
+function ratingGridHtml(c) {
+  const naOn = c.rating == null && (!!state.naChosen[c.id] || !!c.done);
+  const short = { 1: 'Bon', 2: 'Normal', 3: 'Entretien', 4: 'Remplac.' };
+  const opts = RATINGS.map(r => {
+    const on = c.rating === r.v;
+    return `<button class="rg-opt ${on ? 'on' : ''}" data-action="set-rating" data-rating="${r.v}" role="radio" aria-checked="${on}" style="--c:${r.color};--bg:${r.bg}"><b>${r.v}</b><span>${short[r.v]}</span></button>`;
+  }).join('');
+  const na = `<button class="rg-opt ${naOn ? 'on' : ''}" data-action="set-rating" data-rating="na" role="radio" aria-checked="${naOn}" style="--c:${RATING_NA.color};--bg:${RATING_NA.bg}"><b>na</b><span>Non appl.</span></button>`;
+  const r = ratingInfo(c.rating);
+  const legende = r ? `<p class="rg-legend"><b>${esc(r.label)}</b>${{ 1: ' — aucune déficience notable.', 2: ' — l’entretien régulier suffit.', 3: ' — l’élément demande une intervention, sans remplacement.', 4: ' — le remplacement est à planifier.' }[r.v]}</p>` : (naOn ? '<p class="rg-legend"><b>Non applicable</b> — l’élément n’est pas évalué.</p>' : '');
+  return `<div class="rg-grid" role="radiogroup" aria-label="Cote">${opts}${na}</div>${legende}`;
+}
+
+function constatTabHtml(c) {
+  const photos = c.photos || [];
+  const photoThumbsHtml = photos.map(p => {
+    const url = state.photoBlobUrls[p.id];
+    return `<div class="photo-thumb big ${url ? '' : 'loading'}">${url ? `<img src="${url}" alt="">` : `<i data-lucide="loader-2"></i>`}${url && p.tag ? `<div class="tag">${esc(p.tag)}</div>` : ''}</div>`;
+  }).join('');
+  const ld = state.lastDictee;
+  return `
+    <section class="fs">
+      <div class="fs-head">
+        <h3 class="fs-lbl">Photos · ${photos.length}</h3>
+        <button class="link-ai" data-action="analyze" ${state.analyzing || !state.online || !photos.length ? 'disabled' : ''}>
+          <i data-lucide="${state.analyzing ? 'loader-2' : 'sparkles'}" class="${state.analyzing ? 'spin' : ''}"></i>${state.analyzing ? 'Analyse…' : 'Analyser avec l’IA'}
+        </button>
+      </div>
       <div class="photo-strip scr">
-        <button class="photo-add ${state.uploadingPhoto ? 'uploading' : ''}" data-action="add-photo" ${!state.online ? 'disabled' : ''}>
-          <i data-lucide="${state.uploadingPhoto ? 'loader-2' : 'camera'}"></i><span>${state.uploadingPhoto ? 'Envoi…' : 'Photo'}</span>
+        <button class="photo-add big ${state.uploadingPhoto ? 'uploading' : ''}" data-action="add-photo" ${!state.online ? 'disabled' : ''} aria-label="Prendre une photo">
+          <i data-lucide="${state.uploadingPhoto ? 'loader-2' : 'camera'}" class="${state.uploadingPhoto ? 'spin' : ''}"></i><span>${state.uploadingPhoto ? 'Envoi…' : 'Photo'}</span>
         </button>
         ${photoThumbsHtml}
       </div>
       <input type="file" accept="image/*" capture="environment" id="photoFileInput" data-role="photo-file-input" style="display:none">
+      ${state.aiResult ? aiResultHtml(state.aiResult, c) : ''}
+    </section>
 
-      <button class="btn-analyze" data-action="analyze" ${state.analyzing || !state.online ? 'disabled' : ''}>
-        <i data-lucide="${state.analyzing ? 'loader-2' : 'sparkles'}" class="${state.analyzing ? 'spin' : ''}"></i>${state.analyzing ? 'Analyse en cours…' : "Analyser les photos avec l'IA"}
-      </button>
-
-      ${aiCardHtml}
-
-      <div class="sec-head" style="margin-top:24px">
-        <span class="section-lbl" style="margin:0">Cote de l'élément</span>
-        <button class="r-toggle ${c.r_flag ? 'on' : ''}" data-action="toggle-rflag" title="Marqueur R">R</button>
+    <section class="fs">
+      <div class="fs-head">
+        <h3 class="fs-lbl">Cote de l’élément</h3>
+        <button class="r-chip ${c.r_flag ? 'on' : ''}" data-action="toggle-rflag" aria-pressed="${!!c.r_flag}" title="Travaux prévus au carnet précédent non effectués">R · Non effectué</button>
       </div>
-      ${ratingListHtml(c)}
+      ${ratingGridHtml(c)}
+    </section>
 
-      <div class="section-lbl" style="margin-top:26px">Observations</div>
-      ${obsFieldHtml('observationInput', 'comp-textarea', 'observation', 'Observation', c.observation, 'Ce qui est constaté sur place…')}
-      ${obsFieldHtml('causeInput', 'comp-textarea', 'cause_possible', 'Cause possible', c.cause_possible, 'Origine probable du constat…')}
-
-      <div class="obs-field">
-        <label for="delaiInput">Délai suggéré</label>
-        <input id="delaiInput" class="fld-input" data-role="comp-text" data-field="delai_suggere" value="${esc(c.delai_suggere || '')}" placeholder="ex. à court terme">
-        <div class="quick-chips">${delaiChips}</div>
-      </div>
-
-      ${obsFieldHtml('consequencesInput', 'comp-textarea', 'consequences', 'Conséquences additionnelles', c.consequences, 'Si rien n’est fait…')}
-
-      <label class="check-row">
-        <input type="checkbox" data-role="comp-check" data-field="travaux_reportes" ${c.travaux_reportes ? 'checked' : ''}>
-        <span><span class="t">Travaux majeurs reportés ou rejetés</span><span class="s">Selon l'administration, des travaux majeurs ou projets importants ont été reportés ou rejetés pour cet élément.</span></span>
-      </label>
-
-      <div class="sec-head" style="margin-top:26px">
-        <span class="section-lbl" style="margin:0">Précisions</span>
-        <button class="link-btn" data-action="toggle-facets">${state.facetsOpen ? 'Masquer' : 'Préciser'}</button>
-      </div>
-      ${state.facetsOpen ? `<div class="facets-wrap">${facetsHtml(c)}</div>` : `<div class="facets-summary">${esc(facetSuffix(c) || 'Position de façade, emplacement, variante — au besoin.')}</div>`}
-
-      ${ficheZonesHtml(c)}
-
-      <div class="section-lbl" style="margin-top:26px">Données techniques</div>
-      <div class="field-grid">
+    <section class="dictee-card">
+      <div class="dc-row">
+        <button class="dc-mic" data-action="dictee-open" ${!state.online ? 'disabled' : ''} aria-label="Dicter le constat"><i data-lucide="mic"></i></button>
         <div>
-          <label for="yearInput">Année de construction ou réparation</label>
-          <input id="yearInput" data-role="year-input" value="${esc(c.install_year != null ? c.install_year : '')}" inputmode="numeric" placeholder="AAAA">
-        </div>
-        <div>
-          <label for="lifeInput">Durée de vie utile (ans)</label>
-          <input id="lifeInput" data-role="comp-number" data-field="useful_life_years" value="${esc(c.useful_life_years != null ? c.useful_life_years : '')}" inputmode="numeric" placeholder="—">
-        </div>
-        <div>
-          <label for="qtyInput">Quantité</label>
-          <input id="qtyInput" data-role="comp-text" data-field="qty" value="${esc(c.qty != null ? c.qty : '')}" placeholder="—">
-        </div>
-        <div>
-          <label for="costInput">Coût de remplacement ($)</label>
-          <input id="costInput" data-role="comp-number" data-field="replacement_cost" value="${esc(c.replacement_cost != null ? c.replacement_cost : '')}" inputmode="numeric" placeholder="—">
+          <div class="dc-title">Dictez votre constat</div>
+          <div class="dc-sub">Parlez naturellement. L’IA rédige l’observation, la cause, le délai et les conséquences.</div>
         </div>
       </div>
+      <div class="dc-ex"><span>« cloques côté nord »</span><span>« d’ici 5 ans »</span><span>« installé en 2008 »</span></div>
+    </section>
+    ${ld ? `<button class="last-dictee" data-action="fiche-tab" data-tab="etude"><i data-lucide="sparkles"></i><span>Dictée${ld.seconds ? ' de ' + fmtDuree(ld.seconds) : ''} traitée · ${ld.champs} section${ld.champs > 1 ? 's' : ''} proposée${ld.champs > 1 ? 's' : ''} dans Étude</span><i data-lucide="chevron-right"></i></button>` : ''}
 
-      <div class="derived-card ${rep && rep.delta < 0 ? 'late' : ''}">
-        <div class="k">Année anticipée de remplacement</div>
-        <div class="v">${rep ? rep.year : '—'}</div>
-        <div class="s">${esc(repSub)}</div>
+    <button class="row-link" data-action="fiche-tab" data-tab="etude">
+      <span class="rl-icon"><i data-lucide="pencil"></i></span>
+      <span class="rl-mid"><b>Rédiger au clavier</b><span>Passer directement à l’onglet Étude</span></span>
+      <i data-lucide="chevron-right"></i>
+    </button>`;
+}
+
+function banqueListHtml(c, field) {
+  const b = state.banque[c.id + '|' + field];
+  if (!b) return '';
+  if (b.loading) return '<p class="et-hint">Recherche dans votre banque…</p>';
+  if (!b.items.length) return '';
+  return `<p class="et-hint">Formulations déjà validées par votre firme${c.uniformat_code ? ' pour ' + esc(c.uniformat_code) : ''} :</p>
+    <div class="banque-list">${b.items.slice(0, 3).map((s, i) => `<button class="banque-item" data-action="banque-use" data-field="${field}" data-i="${i}"><i data-lucide="plus"></i><span>${esc(s.texte)}</span></button>`).join('')}</div>`;
+}
+
+function etudeCardHtml(c, f) {
+  const etat = etatSection(c, f.field);
+  const pill = etat === 'valide' ? `<span class="et-ok">${ICON_CHECK}Validé</span>`
+    : etat === 'propose' ? '<span class="et-prop">Proposé</span>'
+    : '<span class="et-vide">À compléter</span>';
+  if (f.field === 'delai_suggere') {
+    const cur = c.delai_suggere || '';
+    const opts = DELAIS.map(d => `<button class="dl-opt ${cur === d ? 'on' : ''}" data-action="pick-delai" data-val="${esc(d)}" role="radio" aria-checked="${cur === d}">${esc(DELAIS_LIBELLES[d] || d)}</button>`).join('');
+    const libre = cur && !DELAIS.includes(cur) ? `<p class="et-text">${esc(cur)}</p>` : '';
+    return `<article class="et-card ${etat}">
+      <div class="et-head"><h3>${esc(f.label)}</h3>${pill}</div>
+      ${libre}
+      <div class="dl-grid" role="radiogroup" aria-label="Délai suggéré">${opts}</div>
+      ${etat === 'propose' ? `<button class="et-valider small" data-action="section-valider" data-field="delai_suggere">${ICON_CHECK}Valider le délai</button>` : ''}
+    </article>`;
+  }
+  if (etat === 'vide') {
+    return `<article class="et-card vide">
+      <div class="et-head"><h3>${esc(f.label)}</h3>${pill}</div>
+      ${banqueListHtml(c, f.field)}
+      <div class="et-actions">
+        <button class="et-btn dark-outline" data-action="editor-open-dictee" data-field="${f.field}" ${!state.online ? 'disabled' : ''}><i data-lucide="mic"></i>Dicter</button>
+        <button class="et-btn" data-action="editor-open" data-field="${f.field}">Écrire</button>
       </div>
-
-      <div class="section-lbl" style="margin-top:26px">Attributs</div>
-      ${attributsHtml(c)}
-
-      <div class="section-lbl" style="margin-top:26px">Note vocale</div>
-      ${micSection}
-      ${noteCard}
+    </article>`;
+  }
+  return `<article class="et-card ${etat}">
+    <div class="et-head"><h3>${esc(f.label)}</h3>${pill}</div>
+    <p class="et-text">${esc(c[f.field])}</p>
+    <div class="et-actions">
+      ${etat === 'propose' ? `<button class="et-btn solid" data-action="section-valider" data-field="${f.field}">${ICON_CHECK}Valider</button>` : ''}
+      <button class="et-btn" data-action="editor-open" data-field="${f.field}"><i data-lucide="pencil"></i>Modifier</button>
+      <button class="et-btn round" data-action="editor-open-dictee" data-field="${f.field}" aria-label="Redicter cette section" ${!state.online ? 'disabled' : ''}><i data-lucide="mic"></i></button>
     </div>
+  </article>`;
+}
+
+function etudeTabHtml(c) {
+  const aValider = ETUDE_CHAMPS.filter(f => etatSection(c, f.field) === 'propose').length;
+  const vides = ETUDE_CHAMPS.filter(f => etatSection(c, f.field) === 'vide').length;
+  const ld = state.lastDictee;
+  const resume = (aValider || vides)
+    ? `<div class="et-banner"><i data-lucide="sparkles"></i><span>${ld && ld.champs ? `Rédigé depuis votre dictée${ld.seconds ? ' de ' + fmtDuree(ld.seconds) : ''}. ` : ''}<b>${[aValider ? `${aValider} section${aValider > 1 ? 's' : ''} à valider` : '', vides ? `${vides} à compléter` : ''].filter(Boolean).join(', ')}.</b></span></div>`
+    : `<div class="et-banner ok">${ICON_CHECK}<span><b>Les quatre sections sont validées.</b></span></div>`;
+  const ap = texteApercu(c);
+  return `
+    ${resume}
+    ${ETUDE_CHAMPS.map(f => etudeCardHtml(c, f)).join('')}
+    <label class="toggle-row">
+      <span><b>Travaux majeurs reportés</b><span>Selon l’administration, reportés ou rejetés</span></span>
+      <input type="checkbox" data-role="comp-check" data-field="travaux_reportes" ${c.travaux_reportes ? 'checked' : ''}>
+    </label>
+    <section class="apercu">
+      <div class="fs-head"><h3 class="fs-lbl">Aperçu au rapport</h3>${c.uniformat_code ? `<span class="mono-sub">${esc(c.uniformat_code)}</span>` : ''}</div>
+      <div class="apercu-body"><b>${esc(ap.titre)}</b> ${esc(ap.corps)}${ap.manque ? ` <span class="manque">[${esc(ap.manque)}]</span>` : ''}</div>
+      <p class="et-hint">Version simplifiée : le bureau produit le texte final du rapport à partir de ces sections.</p>
+    </section>`;
+}
+
+function carnetTabHtml(c) {
+  const rep = replacementYear(c);
+  const nowY = new Date().getFullYear();
+  const yr = toInt(c.install_year), vu = toInt(c.useful_life_years);
+  const pct = rep && vu ? Math.max(0, Math.min(100, Math.round(((nowY - yr) / vu) * 100))) : null;
+  const repSub = rep ? (rep.delta > 1 ? `dans ${rep.delta} ans` : rep.delta === 1 ? 'l’an prochain' : rep.delta === 0 ? 'cette année' : `échu depuis ${Math.abs(rep.delta)} an${Math.abs(rep.delta) > 1 ? 's' : ''}`) : '';
+  const ct = state.compTaches && state.compTaches.id === c.id ? state.compTaches : null;
+  const tachesHtml = !ct || ct.loading ? '<p class="et-hint">Chargement du carnet…</p>'
+    : ct.taches.length ? `<div class="tk-list">${ct.taches.map(t => {
+        const retard = t.statut === 'confirmee' && echeanceEnRetard(t.prochaine);
+        return `<div class="tk-row ${t.statut === 'suggeree' ? 'sug' : ''}">
+          <div class="tk-mid"><b>${esc(t.nom)}</b><span>${esc(libelleFrequence(t.frequence_mois))}${t.saison ? ' · ' + esc(t.saison) : ''}${t.derniere ? ' · dernier : ' + esc(t.derniere) : ''}</span></div>
+          ${t.statut === 'suggeree'
+            ? `<button class="tk-confirm" data-action="tache-confirmer" data-id="${esc(t.id)}">Confirmer</button>`
+            : `<span class="tk-date ${retard ? 'late' : ''}">${retard ? 'EN RETARD' : esc(fmtEcheance(t.prochaine) || '—')}</span>`}
+          <button class="tk-del" data-action="tache-supprimer" data-id="${esc(t.id)}" aria-label="Retirer ${esc(t.nom)}"><i data-lucide="x"></i></button>
+        </div>`;
+      }).join('')}</div>`
+    : '<p class="et-hint">Aucune tâche d’entretien pour cette composante.</p>';
+  const sugg = ct && !ct.loading ? ct.suggestions.map((t, i) => `<button class="tk-sugg" data-action="tache-suggeree" data-i="${i}">+ ${esc(t.nom)}</button>`).join('') : '';
+  const draft = state.tacheDraft ? `
+    <div class="tk-draft">
+      <label for="tacheNom" class="sr">Nom de la tâche</label>
+      <input id="tacheNom" class="fld-input" placeholder="ex. Déneigement préventif" value="${esc(state.tacheDraft.nom || '')}" data-role="tache-nom">
+      <div class="tk-draft-row">
+        <label for="tacheFreq" class="sr">Fréquence</label>
+        <select id="tacheFreq" class="fld-input">${FREQUENCES.map(f => `<option value="${f.mois}" ${f.mois === 12 ? 'selected' : ''}>${esc(f.libelle)}</option>`).join('')}</select>
+        <button class="et-btn solid" data-action="tache-draft-ok">Ajouter</button>
+        <button class="et-btn" data-action="tache-draft-cancel">Annuler</button>
+      </div>
+    </div>` : '';
+  return `
+    <section class="fs">
+      <h3 class="fs-lbl">Cycle de vie</h3>
+      <div class="ck-grid">
+        <div class="ck-box">
+          <label for="yearInput">Installé ou refait</label>
+          <input id="yearInput" class="ck-big" data-role="year-input" value="${esc(c.install_year != null ? c.install_year : '')}" inputmode="numeric" placeholder="AAAA">
+        </div>
+        <div class="ck-box">
+          <span class="ck-lbl" id="lifeLbl">Durée de vie utile</span>
+          <div class="ck-step" role="group" aria-labelledby="lifeLbl">
+            <button data-action="life-step" data-delta="-1" aria-label="Diminuer">−</button>
+            <input id="lifeInput" class="ck-big center" data-role="comp-number" data-field="useful_life_years" value="${esc(vu != null ? vu : '')}" inputmode="numeric" placeholder="—" aria-label="Durée de vie utile en années">
+            <button data-action="life-step" data-delta="1" aria-label="Augmenter">+</button>
+          </div>
+        </div>
+      </div>
+      <div class="ck-timeline">
+        <div class="ck-tl-head"><span>Remplacement anticipé</span>${rep ? `<b class="${rep.delta < 0 ? 'late' : ''}">${esc(repSub)}</b>` : ''}</div>
+        <div class="ck-tl-year">${rep ? rep.year : '—'}</div>
+        ${pct != null ? `<div class="ck-bar" aria-hidden="true"><div style="width:${pct}%"></div><span style="left:${pct}%"></span></div>
+        <div class="ck-tl-axis"><span>${yr}</span><span class="now">Auj. · ${pct} %</span><span>${rep.year}</span></div>` : '<p class="ck-tl-hint">Renseignez l’année et la durée de vie utile.</p>'}
+      </div>
+    </section>
+
+    <section class="fs">
+      <h3 class="fs-lbl">Quantité et coût</h3>
+      <div class="ck-grid">
+        <div class="ck-box"><label for="qtyInput">Quantité</label><input id="qtyInput" class="ck-mid" data-role="comp-text" data-field="qty" value="${esc(c.qty != null && c.qty !== '—' ? c.qty : '')}" placeholder="ex. 1 200 m²"></div>
+        <div class="ck-box"><label for="costInput">Coût de remplacement</label><input id="costInput" class="ck-mid" data-role="comp-number" data-field="replacement_cost" value="${esc(c.replacement_cost != null ? c.replacement_cost : '')}" inputmode="numeric" placeholder="$"></div>
+      </div>
+    </section>
+
+    <section class="fs">
+      <div class="fs-head"><h3 class="fs-lbl">Entretien récurrent</h3><span class="mono-sub">Va au carnet d’entretien</span></div>
+      ${tachesHtml}
+      ${draft}
+      ${!state.tacheDraft ? `<div class="tk-suggs">${sugg ? '<span class="tk-sugg-lbl">Suggérées :</span>' + sugg : ''}<button class="tk-sugg solid" data-action="tache-draft">+ Autre tâche</button></div>` : ''}
+    </section>
+
+    <section class="fs">
+      <h3 class="fs-lbl">Attributs</h3>
+      ${attributsHtml(c)}
+    </section>
+
+    <section class="fs">
+      <div class="fs-head">
+        <h3 class="fs-lbl">Zones et précisions</h3>
+        <button class="link-btn" data-action="toggle-facets">${state.facetsOpen ? 'Masquer' : 'Afficher'}</button>
+      </div>
+      ${state.facetsOpen ? `<div class="facets-wrap">${facetsHtml(c)}</div>${ficheZonesHtml(c)}` : `<div class="facets-summary">${esc([componentZones(c).map(k => (zoneInfo(k) || {}).short).filter(Boolean).join(', '), facetSuffix(c)].filter(Boolean).join(' · ') || 'Façade, emplacement, variante, zones de visite')}</div>`}
+    </section>`;
+}
+
+function ficheBottomHtml(c) {
+  const next = state.zone ? nextInZone(c.id) : null;
+  if (state.ficheTab === 'constat') {
+    return `<div class="fiche-bottom duo">
+      <button class="btn-round" data-action="go-liste" aria-label="Retour à la liste"><i data-lucide="chevron-left"></i></button>
+      <button class="btn-ink" data-action="fiche-tab" data-tab="etude">Continuer vers Étude<i data-lucide="arrow-right"></i></button>
+    </div>`;
+  }
+  if (state.ficheTab === 'etude') {
+    return `<div class="fiche-bottom duo">
+      <button class="btn-round" data-action="fiche-tab" data-tab="constat" aria-label="Retour au constat"><i data-lucide="chevron-left"></i></button>
+      <button class="btn-ink" data-action="fiche-tab" data-tab="carnet">Continuer vers Carnet<i data-lucide="arrow-right"></i></button>
+    </div>`;
+  }
+  return `<div class="fiche-bottom duo">
+    <button class="btn-round" data-action="fiche-tab" data-tab="etude" aria-label="Retour à l’étude"><i data-lucide="chevron-left"></i></button>
+    <button class="btn-ink stack" data-action="save-fiche" ${!state.online ? 'disabled' : ''}>${next ? 'Composante suivante' : 'Terminer la fiche'}${next ? `<small>${esc(next.name)}</small>` : ''}</button>
+  </div>`;
+}
+
+function ficheHtml() {
+  if (state.ficheLoading || !state.activeComponent) return `<div class="scr-fiche">${loadingHtml()}</div>`;
+  const c = state.activeComponent;
+  const body = state.ficheTab === 'etude' ? etudeTabHtml(c) : state.ficheTab === 'carnet' ? carnetTabHtml(c) : constatTabHtml(c);
+  return `
+  <div class="scr-fiche">
+    ${ficheHeaderHtml(c)}
+    <div class="fiche-body tab-${state.ficheTab}">${body}</div>
+    ${ficheBottomHtml(c)}
+    ${dicteeOverlayHtml(c)}
+    ${editorOverlayHtml(c)}
+  </div>`;
+}
+
+/* ---------- Superpositions : dictée et éditeur ---------- */
+
+function dicteeTexteHtml(d) {
+  const fin = esc(d.final || '');
+  const interim = esc(d.interim || '');
+  if (!fin && !interim) return `<span class="dt-wait">${d.paused ? 'En pause.' : 'Parlez, nous écoutons…'}</span>`;
+  return `${fin}${interim ? ` <span class="dt-interim">${interim}</span>` : ''}`;
+}
+
+function dicteeOverlayHtml(c) {
+  const d = state.dictee;
+  if (!d) return '';
+  const vocal = !!speechCtor();
+  const bars = [14, 26, 40, 22, 34, 46, 30, 18, 36, 24, 12, 8, 10, 6].map((h, i) => `<span style="height:${h}px" class="${d.recording && !d.paused ? 'live' : ''}"></span>`).join('');
+  if (d.processing) {
+    return `<div class="dictee-ov" role="dialog" aria-label="Dictée"><div class="dt-processing"><i data-lucide="loader-2" class="spin"></i><span>Rédaction des sections…</span></div></div>`;
+  }
+  return `<div class="dictee-ov" role="dialog" aria-label="Dictée du constat">
+    <div class="dt-head">
+      <div><div class="dt-eyebrow">Dictée${c.uniformat_code ? ' · ' + esc(c.uniformat_code) : ''}</div><div class="dt-title">${esc(d.target ? (ETUDE_CHAMPS.find(f => f.field === d.target) || {}).label || c.name : c.name)}</div></div>
+      ${vocal ? `<div class="dt-time"><span class="${d.recording && !d.paused ? 'rec' : ''}"></span><span id="dicteeTime">${fmtDuree(d.seconds)}</span></div>` : ''}
+    </div>
+    <div class="dt-main">
+      ${vocal
+        ? `<p class="dt-text" id="dicteeText" aria-live="polite">${dicteeTexteHtml(d)}</p><div class="dt-wave" aria-hidden="true">${bars}</div>`
+        : `<label for="dicteeTyped" class="dt-eyebrow">Reconnaissance vocale indisponible sur cet appareil</label><textarea id="dicteeTyped" class="dt-typed" data-role="dictee-typed" placeholder="Écrivez votre constat librement : l’IA le répartira dans les sections.">${esc(d.typed)}</textarea>`}
+      ${d.target ? '' : `<div class="dt-help">L’IA répartit votre constat en observation, cause, délai et conséquences. Mentionnez aussi l’année, la quantité ou une tâche d’entretien : elles iront dans l’onglet Carnet.</div>`}
+    </div>
+    <div class="dt-foot">
+      <button class="dt-ghost" data-action="dictee-cancel">Annuler</button>
+      <button class="dt-stop" data-action="dictee-finish" aria-label="Terminer la dictée"><span></span></button>
+      ${vocal ? `<button class="dt-ghost" data-action="dictee-pause">${d.paused ? 'Reprendre' : 'Pause'}</button>` : '<span class="dt-ghost-spacer"></span>'}
+    </div>
+  </div>`;
+}
+
+function editorOverlayHtml(c) {
+  const e = state.editField;
+  if (!e) return '';
+  const f = ETUDE_CHAMPS.find(x => x.field === e.field);
+  const b = state.banque[c.id + '|' + e.field];
+  const banque = f && f.banque && b && b.items.length ? `
+    <section class="ed-sec">
+      <div class="fs-head"><h3 class="fs-lbl">Votre banque${c.uniformat_code ? ' · ' + esc(c.uniformat_code) : ''}</h3><span class="mono-sub">Textes déjà validés</span></div>
+      <div class="ed-banque">${b.items.map((s, i) => `<button data-action="editor-banque" data-i="${i}">${esc(s.texte)}<small>Utilisé dans ${s.etudes} étude${s.etudes > 1 ? 's' : ''}</small></button>`).join('')}</div>
+    </section>` : '';
+  const btn = (mode, label) => `<button class="ed-chip" data-action="editor-reformuler" data-mode="${mode}" ${e.busy ? 'disabled' : ''}>${e.busy === mode ? '<i data-lucide="loader-2" class="spin"></i>' : ''}${label}</button>`;
+  return `<div class="editor-ov" role="dialog" aria-label="Modifier ${esc(e.label)}">
+    <div class="ed-head">
+      <button class="ed-cancel" data-action="editor-close">Annuler</button>
+      <div class="ed-title"><span>${esc(c.name)}</span><b>${esc(e.label)}</b></div>
+      <button class="ed-ok" data-action="editor-save">Valider</button>
+    </div>
+    <div class="ed-body">
+      <label for="editorText" class="sr">${esc(e.label)}</label>
+      <textarea id="editorText" data-role="editor-text" placeholder="${esc(f ? f.placeholder : '')}">${esc(e.draft)}</textarea>
+      <section class="ed-sec">
+        <h3 class="fs-lbl">Retoucher avec l’IA</h3>
+        <div class="ed-chips">${btn('concis', 'Plus concis')}${btn('rapport', 'Ton du rapport')}${btn('corriger', 'Corriger le français')}</div>
+      </section>
+      ${banque}
+    </div>
+    <div class="ed-bar">
+      <button class="ed-mic" data-action="editor-dictee" ${!state.online ? 'disabled' : ''}><i data-lucide="mic"></i>Dicter la suite</button>
+      <span></span>
+      <button class="ed-undo" data-action="editor-undo" ${e.undo.length ? '' : 'disabled'} aria-label="Annuler la dernière modification"><i data-lucide="undo-2"></i></button>
+    </div>
+  </div>`;
+}
+
+/* ---------- Relecture de l'étude ---------- */
+
+function relectureHtml() {
+  const docs = state.components.filter(c => c.done);
+  const parEtat = { a_valider: [], incomplet: [], valide: [] };
+  docs.forEach(c => parEtat[relectureEtat(c)].push(c));
+  const f = state.relectureFiltre || 'a_valider';
+  const total = docs.length, nVal = parEtat.valide.length;
+  const pct = total ? Math.round((nVal / total) * 100) : 0;
+  const chip = (key, label) => `<button class="chip ${f === key ? 'on' : ''}" data-action="relecture-filtre" data-f="${key}">${label} · ${parEtat[key].length}</button>`;
+  const items = parEtat[f].map(c => {
+    const r = ratingInfo(c.rating);
+    const ap = texteApercu(c);
+    const n = ETUDE_CHAMPS.filter(x => etatSection(c, x.field) !== 'vide').length;
+    const etat = relectureEtat(c);
+    return `<article class="rl-item">
+      <div class="rl-meta"><span class="mono-sub">${esc(c.uniformat_code || '')}</span>${r ? `<span class="cote-chip" style="background:${r.bg}">COTE ${r.v}</span>` : ''}<span class="rl-n">${n}/4 sections</span></div>
+      <h3>${esc(c.name)}</h3>
+      <p>${esc(ap.corps) || '<em>Aucun texte.</em>'}${ap.manque ? ` <span class="manque">[${esc(ap.manque)}]</span>` : ''}</p>
+      <div class="rl-actions">
+        ${etat === 'a_valider' ? `<button class="et-btn solid" data-action="relecture-valider" data-id="${esc(c.id)}">${ICON_CHECK}Valider le texte</button>` : ''}
+        <button class="et-btn ${etat === 'incomplet' ? 'dark-outline' : ''}" data-action="relecture-ouvrir" data-id="${esc(c.id)}">${etat === 'incomplet' ? 'Compléter' : 'Modifier'}</button>
+      </div>
+    </article>`;
+  }).join('');
+  const reste = parEtat.a_valider.length + parEtat.incomplet.length;
+  return `<div class="scr-relecture">
+    <div class="hdr">
+      <button class="hdr-back" data-action="go-synth"><i data-lucide="chevron-left"></i>Synthèse</button>
+      <div class="fiche-eyebrow">${esc(state.dossier ? state.dossier.name : '')}</div>
+      <h2>Relecture de l’étude</h2>
+      <div class="rl-progress"><div class="rl-prog-row"><span><b>${nVal}</b> / ${total} textes validés</span><span>${pct} %</span></div><div class="progress-track"><div class="progress-fill ink" style="width:${pct}%"></div></div></div>
+      <div class="chip-row scr">${chip('a_valider', 'À valider')}${chip('incomplet', 'Incomplets')}${chip('valide', 'Validés')}</div>
+    </div>
+    <div class="rl-list">${items || `<div class="empty-state">${f === 'valide' ? 'Aucun texte validé pour l’instant.' : 'Rien dans cette liste.'}</div>`}</div>
     <div class="fiche-bottom">
-      <button class="btn-cta" data-action="save-fiche" ${!state.online ? 'disabled' : ''}><i data-lucide="check"></i>Enregistrer &amp; suivante</button>
+      <button class="btn-ink full" data-action="download-docx" ${state.downloadingDocx || !state.online ? 'disabled' : ''}><i data-lucide="${state.downloadingDocx ? 'loader-2' : 'download'}" class="${state.downloadingDocx ? 'spin' : ''}"></i>Générer l’étude (.docx)</button>
+      ${reste ? `<p class="rl-foot">${reste} texte${reste > 1 ? 's' : ''} encore à relire : le bureau les reverra avant publication.</p>` : ''}
     </div>
   </div>`;
 }
@@ -2085,6 +2774,12 @@ function syntheseHtml() {
         ${decadesHtml ? `<div class="fund-chart">${decadesHtml}</div>` : (state.projectionLoading ? '<div style="font-family:var(--font-mono);font-size:11px;color:rgba(255,255,255,.5)">Calcul en cours…</div>' : '')}
       </div>
 
+      <button class="row-link relire" data-action="go-relecture">
+        <span class="rl-icon"><i data-lucide="book-open"></i></span>
+        <span class="rl-mid"><b>Relire l’étude</b><span>${state.components.filter(c => c.done && relectureEtat(c) === 'valide').length} / ${st.done} textes validés</span></span>
+        <i data-lucide="chevron-right"></i>
+      </button>
+
       <div class="section-lbl" style="margin:24px 0 12px">Rapports</div>
       <div class="reports-list">
         <div class="report-row">
@@ -2144,7 +2839,7 @@ function onRootClick(e) {
     case 'toggle-rflag': onRflagClick(); break;
     case 'set-facet': onFacetClick(t.dataset.field, t.dataset.val); break;
     case 'toggle-facets': state.facetsOpen = !state.facetsOpen; render(); break;
-    case 'pick-delai': if (saveCompField('delai_suggere', t.dataset.val, { force: true })) render(); break;
+    case 'pick-delai': saveSection('delai_suggere', t.dataset.val, 'valide'); render(); break;
     case 'attr-add': onAttrAdd(); break;
     case 'attr-del': onAttrDelete(t.dataset.key); break;
     case 'attr-suggest': {
@@ -2156,8 +2851,32 @@ function onRootClick(e) {
       break;
     }
     case 'imm-choice': onImmChoice(t.dataset.sec, t.dataset.key, t.dataset.val); break;
-    case 'toggle-voice': toggleVoice(); break;
-    case 'note-fallback-send': onNoteFallbackSend(); break;
+    case 'fiche-tab': setFicheTab(t.dataset.tab); break;
+    case 'dictee-open': openDictee(null); break;
+    case 'dictee-cancel': cancelDictee(); break;
+    case 'dictee-finish': finishDictee(); break;
+    case 'dictee-pause': pauseDictee(); break;
+    case 'section-valider': validerSection(t.dataset.field); break;
+    case 'banque-use': useBanqueDirect(t.dataset.field, Number(t.dataset.i)); break;
+    case 'editor-open': openEditor(t.dataset.field); break;
+    case 'editor-open-dictee': openEditor(t.dataset.field); openDictee(t.dataset.field); break;
+    case 'editor-close': closeEditor(); break;
+    case 'editor-save': editorSave(); break;
+    case 'editor-undo': editorUndo(); break;
+    case 'editor-banque': editorUseBanque(Number(t.dataset.i)); break;
+    case 'editor-reformuler': editorReformuler(t.dataset.mode); break;
+    case 'editor-dictee': if (state.editField) openDictee(state.editField.field); break;
+    case 'life-step': stepLife(Number(t.dataset.delta)); break;
+    case 'tache-suggeree': addTacheSuggeree(Number(t.dataset.i)); break;
+    case 'tache-confirmer': patchTache(t.dataset.id, { statut: 'confirmee' }); break;
+    case 'tache-supprimer': deleteTache(t.dataset.id); break;
+    case 'tache-draft': state.tacheDraft = { nom: '' }; render(); { const el = document.getElementById('tacheNom'); if (el) el.focus(); } break;
+    case 'tache-draft-ok': submitTacheDraft(); break;
+    case 'tache-draft-cancel': state.tacheDraft = null; render(); break;
+    case 'go-relecture': state.screen = 'relecture'; window.scrollTo(0, 0); render(); break;
+    case 'relecture-filtre': state.relectureFiltre = t.dataset.f; render(); break;
+    case 'relecture-valider': validerToutComposante(t.dataset.id); break;
+    case 'relecture-ouvrir': openFicheTab(t.dataset.id, 'etude'); break;
     case 'save-fiche': saveFiche(); break;
     case 'download-docx': downloadReport('docx'); break;
     case 'download-xlsx': downloadReport('xlsx'); break;
@@ -2181,8 +2900,12 @@ function onRootInput(e) {
     saveVisite();
     const hint = document.querySelector('.unit-ctx .ctx-hint');
     if (hint) hint.textContent = t.value.trim() ? `Photos étiquetées « Unité ${t.value.trim()} »` : 'Optionnel : étiquette les photos';
-  } else if (t.matches('[data-role="note-fallback-text"]')) {
-    state.noteDraft = t.value;
+  } else if (t.matches('[data-role="editor-text"]')) {
+    if (state.editField) state.editField.draft = t.value;
+  } else if (t.matches('[data-role="dictee-typed"]')) {
+    if (state.dictee) state.dictee.typed = t.value;
+  } else if (t.matches('[data-role="tache-nom"]')) {
+    if (state.tacheDraft) state.tacheDraft.nom = t.value;
   } else if (t.matches('[data-role="attr-key-draft"]')) {
     state.attrKeyDraft = t.value;
   } else if (t.matches('[data-role="attr-val-draft"]')) {
@@ -2231,7 +2954,10 @@ root.addEventListener('change', onRootChange);
 root.addEventListener('focusout', onRootFocusout);
 root.addEventListener('submit', onRootSubmit);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && state.pendingPhoto) { closePhotoPicker(); render(); }
+  if (e.key !== 'Escape') return;
+  if (state.dictee) { cancelDictee(); return; }
+  if (state.editField) { closeEditor(); return; }
+  if (state.pendingPhoto) { closePhotoPicker(); render(); }
 });
 
 window.addEventListener('online', () => { state.online = true; render(); });

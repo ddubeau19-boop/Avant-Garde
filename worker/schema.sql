@@ -83,7 +83,8 @@ CREATE TABLE components (
   variante       TEXT,
   attributs      TEXT,   -- JSON : attributs typés propres à la composante
   parent_id      TEXT,
-  zones          TEXT    -- JSON : zones de visite saisies à la main (null = déduites automatiquement)
+  zones          TEXT,   -- JSON : zones de visite saisies à la main (null = déduites automatiquement)
+  statuts        TEXT    -- JSON : statut par section rédigée ({ "observation": "propose" | "valide", "etat": … })
 );
 
 CREATE TABLE photos (
@@ -163,3 +164,29 @@ CREATE TABLE dossier_documents (
 );
 
 CREATE INDEX idx_dossier_documents_dossier ON dossier_documents(dossier_id);
+
+-- Carnet d'entretien : tâches récurrentes par composante (ou pour l'immeuble
+-- si component_id est nul). Saisies au terrain, ajoutées au bureau ou
+-- suggérées par le catalogue ; seules les tâches confirmées vont au rapport et
+-- à l'onglet « Carnet d'entretien » du .xlsx.
+-- Créée au premier usage par le worker si la base ne l'a pas encore.
+CREATE TABLE taches_entretien (
+  id             TEXT PRIMARY KEY,
+  dossier_id     TEXT NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+  company_id     TEXT NOT NULL REFERENCES companies(id),
+  component_id   TEXT REFERENCES components(id) ON DELETE CASCADE,
+  nom            TEXT NOT NULL,
+  frequence_mois INTEGER,                         -- 6, 12, 24, 36, 60…
+  saison         TEXT,
+  derniere       TEXT,                            -- AAAA ou AAAA-MM
+  prochaine      TEXT,                            -- AAAA-MM
+  realise_par    TEXT,                            -- gestionnaire | entrepreneur
+  statut         TEXT NOT NULL DEFAULT 'confirmee', -- confirmee | suggeree | rejetee
+  source         TEXT NOT NULL DEFAULT 'bureau',    -- terrain | bureau | catalogue | ia
+  raison         TEXT,
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE INDEX idx_taches_dossier   ON taches_entretien(dossier_id);
+CREATE INDEX idx_taches_component ON taches_entretien(component_id);
