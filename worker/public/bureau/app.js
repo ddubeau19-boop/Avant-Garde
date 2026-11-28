@@ -176,6 +176,16 @@ const state = {
 
   publishing: false,
   publishError: null,
+
+  documents: [],           // documents du CA déposés pour ce dossier
+  docCategories: {},
+  documentsLoading: false,
+  documentsError: null,
+  docsOpen: true,
+  docExpanded: {},         // id de document -> détail ouvert
+  docUploads: [],          // noms des fichiers en cours de dépôt / analyse
+  docBusy: {},             // id de document -> nouvelle analyse en cours
+  docDragging: false,
 };
 
 // ---------------------------------------------------------------
@@ -478,6 +488,12 @@ async function openDossier(id) {
   state.batiment = {};
   state.batimentOpen = false;
   state.redactionCache = {};
+  state.documents = [];
+  state.documentsError = null;
+  state.docExpanded = {};
+  state.docUploads = [];
+  state.docBusy = {};
+  loadDocuments(id);
   await loadDossierDetail(id);
 }
 
@@ -838,6 +854,221 @@ async function downloadReport(kind) {
     state.revisionFlashError = e.message || 'Erreur de téléchargement.';
     render();
   }
+}
+
+// ---------------------------------------------------------------
+// Documents du conseil d'administration
+// Chaque document déposé est lu une fois par l'IA côté serveur :
+// catégorie, résumé et faits sont conservés et réinjectés dans la
+// rédaction des composantes qu'ils concernent.
+// ---------------------------------------------------------------
+const DOC_ACCEPT = '.pdf,.docx,.txt,.csv,.md,.jpg,.jpeg,.png,.webp,.gif';
+
+async function loadDocuments(id) {
+  state.documentsLoading = true;
+  state.documentsError = null;
+  try {
+    const data = await apiJson(`/api/dossiers/${id}/documents`);
+    if (state.dossierId !== id) return;
+    state.documents = (data && data.documents) || [];
+    state.docCategories = (data && data.categories) || {};
+  } catch (e) {
+    if (state.dossierId !== id) return;
+    state.documentsError = e.message || 'Impossible de charger les documents.';
+  }
+  state.documentsLoading = false;
+  render();
+}
+
+// Un document ajouté ou retiré change ce que l'IA sait de l'immeuble : les
+// rédactions déjà servies dans cette session ne reflètent plus les documents.
+function documentsChanged() {
+  state.redactionCache = {};
+}
+
+async function uploadDocuments(files) {
+  const id = state.dossierId;
+  const list = Array.from(files || []);
+  if (!id || list.length === 0) return;
+  state.docsOpen = true;
+  for (const f of list) state.docUploads.push(f.name);
+  render();
+  // Un à la fois : chaque dépôt attend la lecture par l'IA, et l'ingénieur voit
+  // les documents arriver un par un plutôt qu'un long silence.
+  for (const f of list) {
+    try {
+      const fd = new FormData();
+      fd.append('file', f);
+      const res = await apiRaw(`/api/dossiers/${id}/documents`, { method: 'POST', body: fd });
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      if (!res.ok) throw new Error((data && data.error) || `Erreur ${res.status}`);
+      if (state.dossierId === id) {
+        state.documents.unshift(data);
+        if (data.statut === 'analyse') state.docExpanded[data.id] = true;
+      }
+      documentsChanged();
+    } catch (e) {
+      state.documentsError = `${f.name} : ${e.message || 'dépôt impossible.'}`;
+    }
+    state.docUploads.splice(state.docUploads.indexOf(f.name), 1);
+    render();
+  }
+}
+
+function replaceDocument(doc) {
+  const i = state.documents.findIndex(d => d.id === doc.id);
+  if (i >= 0) state.documents[i] = doc;
+}
+
+async function reanalyseDocument(docId) {
+  state.docBusy[docId] = true;
+  state.documentsError = null;
+  render();
+  try {
+    replaceDocument(await apiJson(`/api/dossiers/${state.dossierId}/documents/${docId}/analyse`, { method: 'POST' }));
+    documentsChanged();
+  } catch (e) {
+    state.documentsError = e.message || "Nouvelle analyse impossible.";
+  }
+  delete state.docBusy[docId];
+  render();
+}
+
+async function setDocumentCategory(docId, categorie) {
+  try {
+    replaceDocument(await apiJson(`/api/dossiers/${state.dossierId}/documents/${docId}`, { method: 'PATCH', body: JSON.stringify({ categorie }) }));
+    documentsChanged();
+  } catch (e) {
+    state.documentsError = e.message || 'Changement de catégorie impossible.';
+  }
+  render();
+}
+
+async function deleteDocument(docId) {
+  const doc = state.documents.find(d => d.id === docId);
+  if (!window.confirm(`Retirer « ${(doc && (doc.titre || doc.filename)) || 'ce document'} » du dossier ? L'IA n'en tiendra plus compte.`)) return;
+  try {
+    await apiJson(`/api/dossiers/${state.dossierId}/documents/${docId}`, { method: 'DELETE' });
+    state.documents = state.documents.filter(d => d.id !== docId);
+    documentsChanged();
+  } catch (e) {
+    state.documentsError = e.message || 'Suppression impossible.';
+  }
+  render();
+}
+
+async function openDocumentFile(docId) {
+  // La route exige le jeton : on passe par un blob plutôt qu'un lien direct.
+  const win = window.open('', '_blank');
+  try {
+    const res = await apiRaw(`/api/dossiers/${state.dossierId}/documents/${docId}/file`);
+    if (!res.ok) throw new Error('Fichier introuvable.');
+    const url = URL.createObjectURL(await res.blob());
+    if (win) win.location.href = url; else window.location.href = url;
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) {
+    if (win) win.close();
+    state.documentsError = e.message || 'Ouverture impossible.';
+    render();
+  }
+}
+
+function docIcon(doc) {
+  const n = String(doc.filename || '').toLowerCase();
+  if (n.endsWith('.pdf')) return 'file-text';
+  if (/\.(jpe?g|png|webp|gif)$/.test(n)) return 'image';
+  if (/\.(csv)$/.test(n)) return 'table-2';
+  return 'file';
+}
+function docSize(bytes) {
+  if (!bytes) return '';
+  if (bytes < 1024 * 1024) return Math.max(1, Math.round(bytes / 1024)) + ' Ko';
+  return (bytes / 1024 / 1024).toFixed(1).replace('.', ',') + ' Mo';
+}
+
+function docRowHtml(doc) {
+  const busy = !!state.docBusy[doc.id];
+  const open = !!state.docExpanded[doc.id];
+  const faits = Array.isArray(doc.faits) ? doc.faits : [];
+  let statut;
+  if (busy) statut = `<span class="doc-status busy"><i data-lucide="loader-2" class="spin"></i>Analyse…</span>`;
+  else if (doc.statut === 'analyse') statut = `<span class="doc-status ok"><i data-lucide="sparkles"></i>${faits.length} fait${faits.length > 1 ? 's' : ''}</span>`;
+  else if (doc.statut === 'erreur') statut = `<span class="doc-status err" title="${escapeHtml(doc.erreur || '')}"><i data-lucide="alert-triangle"></i>Non analysé</span>`;
+  else statut = `<span class="doc-status"><i data-lucide="clock"></i>En attente</span>`;
+  const cats = state.docCategories || {};
+  const options = Object.keys(cats).map(k => `<option value="${k}" ${k === doc.categorie ? 'selected' : ''}>${escapeHtml(cats[k])}</option>`).join('');
+  return `
+  <div class="doc-row ${open ? 'open' : ''}">
+    <div class="doc-main">
+      <div class="doc-icon"><i data-lucide="${docIcon(doc)}"></i></div>
+      <button class="doc-title-btn" data-action="toggle-doc" data-id="${doc.id}">
+        <div class="doc-title">${escapeHtml(doc.titre || doc.filename)}</div>
+        <div class="doc-sub">${escapeHtml(doc.filename)}${doc.size ? ' · ' + docSize(doc.size) : ''}${doc.date_document ? ' · ' + escapeHtml(doc.date_document) : ''}</div>
+      </button>
+      <select class="doc-cat" data-role="doc-cat" data-id="${doc.id}" title="${doc.categorie_manuelle ? 'Catégorie choisie manuellement' : 'Catégorie proposée par l’IA — modifiable'}">
+        ${doc.categorie ? '' : '<option value="" selected>Catégorie…</option>'}${options}
+      </select>
+      ${statut}
+      <div class="doc-actions">
+        <button class="icon-btn sm" data-action="open-doc" data-id="${doc.id}" title="Ouvrir le fichier"><i data-lucide="external-link"></i></button>
+        <button class="icon-btn sm" data-action="reanalyse-doc" data-id="${doc.id}" title="Relancer l'analyse IA" ${busy ? 'disabled' : ''}><i data-lucide="refresh-cw"></i></button>
+        <button class="icon-btn sm" data-action="delete-doc" data-id="${doc.id}" title="Retirer du dossier"><i data-lucide="trash-2"></i></button>
+      </div>
+    </div>
+    ${open ? `
+    <div class="doc-detail">
+      ${doc.statut === 'erreur' ? `<div class="doc-err">${escapeHtml(doc.erreur || 'Analyse impossible.')}</div>` : ''}
+      ${doc.resume ? `<p class="doc-resume">${escapeHtml(doc.resume)}</p>` : ''}
+      ${faits.length ? `
+      <div class="doc-faits-head">Faits retenus pour l'analyse</div>
+      <ul class="doc-faits">
+        ${faits.map(f => `<li>${f.annee ? `<span class="doc-annee">${f.annee}</span>` : ''}<span>${escapeHtml(f.texte)}</span>${f.uniformat ? `<span class="doc-code">${escapeHtml(f.uniformat)}</span>` : ''}</li>`).join('')}
+      </ul>` : (doc.statut === 'analyse' ? `<div class="doc-empty">Aucun fait exploitable n'a été trouvé dans ce document.</div>` : '')}
+    </div>` : ''}
+  </div>`;
+}
+
+function documentsPanelHtml() {
+  const docs = state.documents || [];
+  const analysed = docs.filter(d => d.statut === 'analyse');
+  const nFaits = analysed.reduce((n, d) => n + (Array.isArray(d.faits) ? d.faits.length : 0), 0);
+  const uploading = state.docUploads.length;
+  const sub = docs.length
+    ? `${docs.length} document${docs.length > 1 ? 's' : ''} · ${nFaits} fait${nFaits > 1 ? 's' : ''} utilisé${nFaits > 1 ? 's' : ''} par l'IA pour la rédaction`
+    : 'Carnet d’entretien, étude antérieure, rapports, factures, procès-verbaux…';
+  const head = `
+    <button class="imm-head" data-action="toggle-docs" aria-expanded="${state.docsOpen ? 'true' : 'false'}">
+      <div class="imm-head-icon" style="background:var(--orange-wash);color:var(--accent-press)"><i data-lucide="folder-open"></i></div>
+      <div style="flex:1">
+        <div class="imm-head-title">Documents du conseil d'administration</div>
+        <div class="imm-head-sub">${sub}</div>
+      </div>
+      ${uploading ? `<span class="doc-status busy"><i data-lucide="loader-2" class="spin"></i>${uploading} en analyse</span>` : ''}
+      <i data-lucide="${state.docsOpen ? 'chevron-up' : 'chevron-down'}" style="color:var(--ink-500)"></i>
+    </button>`;
+  if (!state.docsOpen) return `<div class="imm-panel">${head}</div>`;
+  return `
+  <div class="imm-panel open">
+    ${head}
+    <div class="imm-body">
+      ${state.documentsError ? errorBanner(state.documentsError) : ''}
+      <label class="doc-drop ${state.docDragging ? 'drag' : ''}" data-role="doc-drop">
+        <input type="file" data-role="doc-input" accept="${DOC_ACCEPT}" multiple hidden>
+        <i data-lucide="upload-cloud"></i>
+        <div class="doc-drop-t">Déposez les documents remis par le CA, ou <u>parcourez</u></div>
+        <div class="doc-drop-s">PDF, Word (.docx), images, texte ou CSV · 25 Mo max. Chaque document est lu une fois par l'IA, classé, et ses faits (travaux, années, coûts, déficiences) alimentent la rédaction.</div>
+      </label>
+      ${state.docUploads.map(n => `
+      <div class="doc-row pending"><div class="doc-main">
+        <div class="doc-icon"><i data-lucide="loader-2" class="spin"></i></div>
+        <div style="flex:1;min-width:0"><div class="doc-title">${escapeHtml(n)}</div><div class="doc-sub">Lecture et classement par l'IA…</div></div>
+      </div></div>`).join('')}
+      ${state.documentsLoading && docs.length === 0 ? spinnerBlock('Chargement des documents…') : ''}
+      ${docs.map(docRowHtml).join('')}
+      <div class="imm-foot">Les faits tirés des documents sont cités comme tels au rapport (« selon les documents fournis par l'administration ») et ne remplacent jamais le constat de visite. Un document classé « Carnet d'entretien » est aussi pris en compte à la section 1.4 et dans la mention de révision du carnet.</div>
+    </div>
+  </div>`;
 }
 
 // ---------------------------------------------------------------
@@ -1373,6 +1604,8 @@ function renderRevision() {
         </div>
       </button>
 
+      ${documentsPanelHtml()}
+
       ${batimentPanelHtml(d)}
 
       <div class="comp-section-head">
@@ -1589,10 +1822,11 @@ function renderReviewIA() {
           </div>
           <div class="rvia-head-right">
             ${source ? (() => {
-              const libelles = { 'ia': ['sparkles', 'Rédigé par l’IA'], 'ia+banque': ['library', 'IA + banque de la firme'], 'valide': ['check-circle-2', 'Validé par l’ingénieur'], 'gabarit': ['file-text', 'Gabarit'] };
+              const libelles = { 'ia': ['sparkles', 'Rédigé par l’IA'], 'ia+banque': ['library', 'IA + banque de la firme'], 'ia+documents': ['folder-open', 'IA + documents du CA'], 'valide': ['check-circle-2', 'Validé par l’ingénieur'], 'gabarit': ['file-text', 'Gabarit'] };
               const [ic, lib] = libelles[source] || libelles.gabarit;
               return `<span class="src-badge ${source === 'gabarit' ? '' : 'ia'}"><i data-lucide="${ic}" style="width:12px;height:12px"></i>${lib}</span>`;
             })() : ''}
+            ${r && Array.isArray(r.documents_utilises) && r.documents_utilises.length ? `<span class="src-badge" title="${escapeHtml(r.documents_utilises.map(f => f.texte + ' — ' + f.source).join('\n'))}"><i data-lucide="folder-open" style="width:12px;height:12px"></i>${r.documents_utilises.length} fait${r.documents_utilises.length > 1 ? 's' : ''} des documents</span>` : ''}
             ${r && r.exemples_utilises ? `<span class="src-badge" title="Textes déjà validés par votre firme, utilisés comme exemples de style — jamais comme source de faits."><i data-lucide="library" style="width:12px;height:12px"></i>${r.exemples_utilises} exemple${r.exemples_utilises > 1 ? 's' : ''}</span>` : ''}
             <span class="rvia-status-badge" style="background:${conf ? 'var(--green-wash)' : 'var(--orange-wash)'};color:${conf ? 'var(--green)' : 'var(--accent-press)'}"><i data-lucide="${conf ? 'check' : 'pencil'}" style="width:13px;height:13px"></i>${conf ? 'Confirmée' : 'À réviser'}</span>
           </div>
@@ -1614,6 +1848,7 @@ function renderReviewIA() {
               <div class="rvia-meta-row"><span class="k">Année anticipée</span><span class="v">${rep ? rep.year : '—'}</span></div>
             </div>
             ${c.observation ? `<div class="rvia-terrain-note"><div class="k">Observation du terrain</div><div class="v">${escapeHtml(c.observation)}</div></div>` : ''}
+            ${r && Array.isArray(r.documents_utilises) && r.documents_utilises.length ? `<div class="rvia-terrain-note"><div class="k">Documents du CA</div>${r.documents_utilises.map(f => `<div class="v" style="margin-top:6px">${escapeHtml(f.texte)}<div style="font-size:11px;color:var(--ink-400);margin-top:2px">${escapeHtml(f.source)}</div></div>`).join('')}</div>` : ''}
           </div>
           <div class="rvia-sections-col cscr">
             ${redactionBodyHtml()}
@@ -1729,6 +1964,26 @@ function initEvents() {
         render();
         break;
       }
+      case 'toggle-docs':
+        state.docsOpen = !state.docsOpen;
+        render();
+        break;
+      case 'toggle-doc': {
+        const did = btn.getAttribute('data-id');
+        if (state.docExpanded[did]) delete state.docExpanded[did];
+        else state.docExpanded[did] = true;
+        render();
+        break;
+      }
+      case 'open-doc':
+        openDocumentFile(btn.getAttribute('data-id'));
+        break;
+      case 'reanalyse-doc':
+        reanalyseDocument(btn.getAttribute('data-id'));
+        break;
+      case 'delete-doc':
+        deleteDocument(btn.getAttribute('data-id'));
+        break;
       case 'toggle-batiment':
         state.batimentOpen = !state.batimentOpen;
         render();
@@ -1772,6 +2027,39 @@ function initEvents() {
     }
   });
 
+
+  app.addEventListener('change', (e) => {
+    const t = e.target;
+    if (!t || !t.matches) return;
+    if (t.matches('[data-role="doc-input"]')) { uploadDocuments(t.files); t.value = ''; return; }
+    if (t.matches('[data-role="doc-cat"]') && t.value) { setDocumentCategory(t.getAttribute('data-id'), t.value); return; }
+  });
+
+  // Glisser-déposer sur la zone de dépôt. dragenter/dragleave se déclenchent
+  // aussi sur les enfants : on ne bascule l'état qu'à l'entrée et à la sortie
+  // réelles de la zone, et on ne re-rend que sur changement.
+  const dropZone = (e) => e.target && e.target.closest && e.target.closest('[data-role="doc-drop"]');
+  const setDragging = (v) => {
+    if (state.docDragging === v) return;
+    state.docDragging = v;
+    const z = document.querySelector('[data-role="doc-drop"]');
+    if (z) z.classList.toggle('drag', v);
+  };
+  app.addEventListener('dragover', (e) => {
+    if (!dropZone(e)) return;
+    e.preventDefault();
+    setDragging(true);
+  });
+  app.addEventListener('dragleave', (e) => {
+    const z = dropZone(e);
+    if (z && !z.contains(e.relatedTarget)) setDragging(false);
+  });
+  app.addEventListener('drop', (e) => {
+    if (!dropZone(e)) return;
+    e.preventDefault();
+    setDragging(false);
+    uploadDocuments(e.dataTransfer && e.dataTransfer.files);
+  });
 
   // focusout bubbles (unlike blur), so a single delegated listener works for
   // the solde input and the contenteditable table cells.

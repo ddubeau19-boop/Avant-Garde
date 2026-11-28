@@ -3686,9 +3686,10 @@ function localisationMaison(component) {
   if (empl) morceaux.push(empl.toLowerCase());
   return morceaux.join(", ");
 }
-function phraseCarnet(dossier) {
+function phraseCarnet(dossier, documents) {
   const info = infoBatiment(dossier);
-  return info?.documents?.carnet_entretien === "oui" ? CARNET_REVISE : CARNET_ABSENT;
+  const carnetDepose = (documents ?? []).some((d) => d.categorie === "carnet_entretien");
+  return info?.documents?.carnet_entretien === "oui" || carnetDepose ? CARNET_REVISE : CARNET_ABSENT;
 }
 function etatDeterministe(component, dossier) {
   const nom = sansNotesInternes(component?.name ?? "l'élément");
@@ -3848,9 +3849,282 @@ d'autres immeubles : en importer un détail serait une faute dans un rapport sig
 `;
 }
 
-async function etatDeLActif(component, dossier, apiKey, ligne, exemples) {
+// ===========================================================================
+// DOCUMENTS DU CONSEIL D'ADMINISTRATION
+// ---------------------------------------------------------------------------
+// Le CA remet souvent des documents (carnet d'entretien, étude antérieure,
+// rapports d'expertise, factures, procès-verbaux…). Chacun est lu UNE fois par
+// le modèle à son dépôt : il en tire une catégorie, un résumé et une liste de
+// faits datés, rattachés quand c'est possible à un code Uniformat. Ces faits
+// sont ensuite injectés dans la rédaction des composantes qu'ils concernent.
+//   — Une seule lecture : le résultat est conservé en base, la rédaction ne
+//     relit jamais le fichier (coût et délai constants, quel que soit le PDF).
+//   — Les faits documentaires restent attribués (« selon les documents fournis
+//     par l'administration ») : ils ne valent pas constat de terrain.
+// ===========================================================================
+const CATEGORIES_DOCUMENTS = {
+  carnet_entretien: "Carnet d'entretien",
+  etude_fp_anterieure: "Étude de fonds de prévoyance antérieure",
+  rapports_inspection: "Rapports d'inspection / déficiences",
+  rapports_travaux: "Rapports de travaux « grands projets »",
+  soumissions_factures: "Soumissions, contrats et factures",
+  etats_financiers: "États financiers et budget",
+  proces_verbaux: "Procès-verbaux (CA, assemblée)",
+  declaration_copropriete: "Déclaration de copropriété",
+  certificat_localisation: "Certificat de localisation",
+  plans_construction: "Plans de construction",
+  plans_structure: "Plans de structure",
+  plans_mecaniques: "Plans mécaniques",
+  plan_amenagement_ext: "Plan d'aménagement extérieur",
+  garanties: "Garanties et certificats",
+  correspondance: "Correspondance",
+  autre: "Autre document"
+};
+const DOC_TAILLE_MAX = 25 * 1024 * 1024;   // limite de l'API pour un PDF : 32 Mo
+const DOC_IMAGE_TAILLE_MAX = 5 * 1024 * 1024;
+const DOC_FAITS_MAX = 40;                  // faits conservés par document
+const DOC_FAITS_PAR_COMPOSANTE = 6;
+const DOC_TYPES_IMAGE = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+
+let tableDocumentsPrete = false;
+async function assurerTableDocuments(db) {
+  if (tableDocumentsPrete || !db) return;
+  // La table est arrivée après la production : la base qui ne l'a pas encore
+  // la reçoit au premier usage, comme la colonne components.zones.
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS dossier_documents (
+      id            TEXT PRIMARY KEY,
+      dossier_id    TEXT NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+      company_id    TEXT NOT NULL REFERENCES companies(id),
+      r2_key        TEXT NOT NULL,
+      filename      TEXT NOT NULL,
+      content_type  TEXT,
+      size          INTEGER,
+      categorie     TEXT,
+      categorie_manuelle INTEGER NOT NULL DEFAULT 0,
+      titre         TEXT,
+      date_document TEXT,
+      resume        TEXT,
+      faits         TEXT,
+      statut        TEXT NOT NULL DEFAULT 'en_attente',
+      erreur        TEXT,
+      uploaded_by   TEXT REFERENCES users(id),
+      created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      analysed_at   TEXT
+    )`),
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_dossier_documents_dossier ON dossier_documents(dossier_id)")
+  ]);
+  tableDocumentsPrete = true;
+}
+
+function typeDocument(filename, contentType) {
+  const nom = String(filename ?? "").toLowerCase();
+  const type = String(contentType ?? "").toLowerCase();
+  if (type === "application/pdf" || nom.endsWith(".pdf")) return "pdf";
+  if (nom.endsWith(".docx") || type.includes("wordprocessingml")) return "docx";
+  if (DOC_TYPES_IMAGE.includes(type) || /\.(jpe?g|png|webp|gif)$/.test(nom)) return "image";
+  if (type.startsWith("text/") || /\.(txt|csv|md)$/.test(nom)) return "texte";
+  return null;
+}
+function typeImage(filename, contentType) {
+  if (DOC_TYPES_IMAGE.includes(contentType)) return contentType;
+  const nom = String(filename ?? "").toLowerCase();
+  if (nom.endsWith(".png")) return "image/png";
+  if (nom.endsWith(".webp")) return "image/webp";
+  if (nom.endsWith(".gif")) return "image/gif";
+  return "image/jpeg";
+}
+
+function sansAccents(s) {
+  return String(s ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+}
+function racineUniformat(code) {
+  return sansAccents(code).replace(/[^a-z0-9]/g, "").toUpperCase();
+}
+
+function nettoyerAnalyseDocument(brut) {
+  const o = brut && typeof brut === "object" && !Array.isArray(brut) ? brut : {};
+  const texte = (v, max) => {
+    const s = sansNotesInternes(String(v ?? "")).trim();
+    return s ? s.slice(0, max) : null;
+  };
+  const categorie = CATEGORIES_DOCUMENTS[o.categorie] ? o.categorie : "autre";
+  const faits = (Array.isArray(o.faits) ? o.faits : []).map((f) => {
+    if (typeof f === "string") f = { texte: f };
+    if (!f || typeof f !== "object") return null;
+    const t = texte(f.texte, 600);
+    if (!t) return null;
+    const annee = Number(f.annee);
+    return {
+      texte: t,
+      uniformat: texte(f.uniformat, 20),
+      cat: CATEGORIES[f.cat] ? f.cat : null,
+      annee: Number.isInteger(annee) && annee > 1800 && annee < 2200 ? annee : null,
+      mots: (Array.isArray(f.mots) ? f.mots : []).map((m) => texte(m, 40)).filter(Boolean).slice(0, 8)
+    };
+  }).filter(Boolean).slice(0, DOC_FAITS_MAX);
+  return {
+    categorie,
+    titre: texte(o.titre, 200),
+    date_document: texte(o.date_document, 20),
+    resume: texte(o.resume, 1500),
+    faits
+  };
+}
+
+// Lecture unique d'un document du CA par le modèle.
+async function analyserDocument(apiKey, { buffer, filename, contentType, dossier }) {
+  if (!apiKey) throw new Error("aucune clé API configurée : le document est conservé mais n'a pas été analysé");
+  const genre = typeDocument(filename, contentType);
+  const catalogueCategories = Object.entries(CATEGORIES_DOCUMENTS).map(([k, v]) => `"${k}" — ${v}`).join("\n");
+  const catalogueComposantes = Object.entries(CATEGORIES).map(([k, v]) => `"${k}" — ${v.label}`).join("\n");
+  const contexte = [
+    dossier?.name ? `Syndicat : ${dossier.name}` : null,
+    dossier?.address ? `Adresse : ${dossier.address}${dossier.city ? ", " + dossier.city : ""}` : null,
+    dossier?.built_year ? `Année de construction au dossier : ${dossier.built_year}` : null,
+    dossier?.units ? `Nombre d'unités : ${dossier.units}` : null
+  ].filter(Boolean).join("\n");
+  const consigne = `Tu assistes une firme québécoise qui prépare une étude de fonds de prévoyance et
+un carnet d'entretien (Loi 16) pour un syndicat de copropriété. Le conseil
+d'administration a remis le document ci-joint (« ${filename} »). Lis-le une fois
+pour en tirer ce qui servira à l'analyse et à la rédaction du rapport.
+
+IMMEUBLE :
+${contexte || "(aucune information)"}
+
+1. CATÉGORIE — une seule clé parmi :
+${catalogueCategories}
+
+2. TITRE court et descriptif, DATE du document (AAAA ou AAAA-MM-JJ, null si absente),
+   RÉSUMÉ de 2 à 4 phrases sur ce que le document apporte à l'étude.
+
+3. FAITS — les informations vérifiables utiles à l'étude, une par fait :
+   travaux réalisés ou reportés et leur année, remplacements, entrepreneurs,
+   coûts de travaux ou soumissions, déficiences signalées, garanties, durées de
+   vie annoncées, solde et cotisation du fonds de prévoyance, décisions du CA
+   sur l'entretien, éléments déclarés privatifs ou communs.
+   Pour chaque fait :
+   - "texte" : le fait en une phrase autonome, en français, avec sa date si connue;
+   - "uniformat" : code Uniformat II de l'élément visé si tu peux l'établir
+     (ex. "B3010" toiture, "B2010" murs extérieurs, "B2020" fenêtres,
+     "D3020" chauffage, "D1010" ascenseurs, "G2020" stationnement), sinon null;
+   - "cat" : catégorie de composante parmi ${Object.keys(CATEGORIES).map((k) => `"${k}"`).join(", ")}, ou null;
+     (${catalogueComposantes.replace(/\n/g, "; ")})
+   - "annee" : année du fait (nombre) ou null;
+   - "mots" : 1 à 5 mots-clés de l'élément visé (ex. ["toiture", "membrane"]).
+   Au plus ${DOC_FAITS_MAX} faits, les plus utiles d'abord.
+
+RÈGLES : ne retiens que ce que le document dit réellement. N'invente aucune
+année, aucun montant, aucun élément. Si le document n'apporte rien d'utile,
+renvoie une liste de faits vide.
+
+Réponds UNIQUEMENT par un objet JSON :
+{"categorie": "...", "titre": "...", "date_document": "...", "resume": "...", "faits": [{"texte": "...", "uniformat": null, "cat": null, "annee": null, "mots": []}]}`;
+
+  let content;
+  if (genre === "pdf") {
+    content = [
+      { type: "document", source: { type: "base64", media_type: "application/pdf", data: arrayBufferToBase64(buffer) } },
+      { type: "text", text: consigne }
+    ];
+  } else if (genre === "image") {
+    content = [
+      { type: "image", source: { type: "base64", media_type: typeImage(filename, contentType), data: arrayBufferToBase64(buffer) } },
+      { type: "text", text: consigne }
+    ];
+  } else if (genre === "docx") {
+    const texte = paragraphesDocx(await lireDocx(buffer)).join("\n");
+    if (!texte.trim()) throw new Error("aucun texte trouvé dans ce .docx");
+    content = `${consigne}\n\nTEXTE DU DOCUMENT :\n${texte.slice(0, 150000)}`;
+  } else if (genre === "texte") {
+    const texte = new TextDecoder().decode(buffer);
+    content = `${consigne}\n\nTEXTE DU DOCUMENT :\n${texte.slice(0, 150000)}`;
+  } else {
+    throw new Error("format non pris en charge");
+  }
+  const brut = await callClaude(apiKey, { content, maxTokens: 8000 });
+  return nettoyerAnalyseDocument(extractJson(brut));
+}
+
+// Documents analysés d'un dossier, prêts pour la rédaction.
+async function documentsPour(db, dossierId) {
+  if (!db || !dossierId) return [];
+  try {
+    const res = await db.prepare(
+      `SELECT id, filename, categorie, titre, date_document, resume, faits
+         FROM dossier_documents
+        WHERE dossier_id = ?1 AND statut = 'analyse'
+        ORDER BY created_at ASC`
+    ).bind(dossierId).all();
+    return (res.results ?? []).map((d) => ({ ...d, faits: (() => { try { return JSON.parse(d.faits || "[]"); } catch { return []; } })() }));
+  } catch {
+    // Table absente ou illisible : les documents sont un appui, jamais une
+    // condition pour rédiger.
+    return [];
+  }
+}
+
+// Faits documentaires qui concernent une composante : même code Uniformat
+// d'abord, puis mots-clés retrouvés dans le nom ou la variante. La seule
+// catégorie ne suffit pas — « enveloppe » couvre trop d'éléments distincts.
+function faitsDocumentairesPour(documents, component, max = DOC_FAITS_PAR_COMPOSANTE) {
+  if (!Array.isArray(documents) || documents.length === 0 || !component) return [];
+  const code = racineUniformat(component.uniformat_code);
+  const libelle = sansAccents(`${component.name ?? ""} ${component.variante ?? ""}`);
+  const candidats = [];
+  for (const doc of documents) {
+    for (const f of doc.faits ?? []) {
+      let n = 0;
+      const fc = racineUniformat(f.uniformat);
+      if (code && fc) {
+        if (code.slice(0, 5) === fc.slice(0, 5)) n += 80;
+        else if (code.slice(0, 3) === fc.slice(0, 3)) n += 45;
+      }
+      let motsTrouves = 0;
+      for (const m of f.mots ?? []) {
+        const mot = sansAccents(m).trim();
+        if (mot.length >= 4 && libelle.includes(mot)) motsTrouves++;
+      }
+      n += Math.min(motsTrouves, 2) * 40;
+      if (n > 0 && f.cat && f.cat === component.cat) n += 15;
+      if (n >= 40) candidats.push({ n, fait: f, doc });
+    }
+  }
+  return candidats
+    .sort((a, b) => b.n - a.n || (b.fait.annee ?? 0) - (a.fait.annee ?? 0))
+    .slice(0, max)
+    .map(({ fait, doc }) => ({
+      texte: fait.texte,
+      annee: fait.annee,
+      source: [CATEGORIES_DOCUMENTS[doc.categorie] ?? "Document", doc.titre || doc.filename, doc.date_document].filter(Boolean).join(" · ")
+    }));
+}
+
+function blocFaitsDocumentaires(faits) {
+  if (!faits || faits.length === 0) return "";
+  return `
+INFORMATIONS TIRÉES DES DOCUMENTS REMIS PAR LE CONSEIL D'ADMINISTRATION :
+${faits.map((f) => `- ${f.texte} (source : ${f.source})`).join("\n")}
+
+CES INFORMATIONS sont des faits documentaires, pas des constats de visite. Tu peux
+les intégrer (année du dernier remplacement, travaux réalisés, déficiences déjà
+signalées) en les attribuant : « selon les documents fournis par l'administration ».
+Si elles contredisent le relevé de terrain, le relevé prime : mentionne la
+divergence avec prudence, sans trancher.
+`;
+}
+
+// Clés de documents reçus : celles cochées à la fiche d'immeuble et celles des
+// documents déposés au bureau.
+function documentsRecus(info, documents) {
+  const recus = new Set(Object.entries(info?.documents ?? {}).filter(([, v]) => v === "oui").map(([k]) => k));
+  for (const d of documents ?? []) if (d.categorie) recus.add(d.categorie);
+  return recus;
+}
+
+async function etatDeLActif(component, dossier, apiKey, ligne, exemples, faitsDocs = []) {
   const repli = etatDeterministe(component, dossier);
-  const sansDonnees = !String(component?.observation ?? "").trim() && component?.rating == null;
+  const sansDonnees = !String(component?.observation ?? "").trim() && component?.rating == null && faitsDocs.length === 0;
   if (!apiKey || sansDonnees) return { texte: repli, source: "gabarit" };
   const prompt = `Tu rédiges la sous-section « ÉTAT DE L'ACTIF » d'une fiche d'élément du
 Plan de gestion de l'actif (carnet d'entretien) de Condo Stratégis, firme québécoise en
@@ -3882,13 +4156,15 @@ RÈGLES ABSOLUES :
 ${blocExemples(exemples)}
 FAITS DU RELEVÉ :
 ${faitsElement(component, dossier, ligne)}
+${blocFaitsDocumentaires(faitsDocs)}
 
 Réponds uniquement par le texte de la sous-section.`;
   try {
     const brut = await callClaude(apiKey, { content: prompt, maxTokens: 700 });
     const texte = sansNotesInternes(brut);
     if (texte.length < 40) return { texte: repli, source: "gabarit" };
-    return { texte, source: exemples && exemples.length ? "ia+banque" : "ia" };
+    const source = faitsDocs.length ? "ia+documents" : exemples && exemples.length ? "ia+banque" : "ia";
+    return { texte, source };
   } catch {
     return { texte: repli, source: "gabarit" };
   }
@@ -3948,11 +4224,12 @@ async function genFicheElement(component, dossier, apiKey, opts = {}) {
   // Un texte validé par l'ingénieur fait foi : le rapport doit imprimer sa
   // correction, pas une nouvelle génération qui la contredirait.
   const retenu = String(opts.texteRetenu ?? "").trim();
+  const faitsDocs = faitsDocumentairesPour(opts.documents, component);
   const etat = retenu
     ? { texte: retenu, source: "valide" }
-    : await etatDeLActif(component, dossier, apiKey, ligne, opts.exemples);
+    : await etatDeLActif(component, dossier, apiKey, ligne, opts.exemples, faitsDocs);
   const attention = attentionSpeciale(component);
-  const carnet = phraseCarnet(dossier);
+  const carnet = phraseCarnet(dossier, opts.documents);
   return {
     titre: code ? `${nom} (${code})` : nom,
     coteRapport: coteRapport(component?.rating),
@@ -3986,7 +4263,10 @@ async function genFicheElement(component, dossier, apiKey, opts = {}) {
         actif: attention.actif
       }
     ],
-    source: etat.source
+    source: etat.source,
+    // Seulement si le modèle les a effectivement reçus : le gabarit déterministe
+    // ne les emploie pas, et un texte validé fait foi tel quel.
+    documents_utilises: etat.source === "ia+documents" ? faitsDocs : []
   };
 }
 async function enParallele(items, limite, fn) {
@@ -4171,7 +4451,8 @@ components.post("/:id/redaction", async (c) => {
   const exemples = dejaValide ? [] : exemplesPour(banque, component);
   const fiche = await genFicheElement(component, dossier, c.env.ANTHROPIC_API_KEY, {
     exemples,
-    texteRetenu: dejaValide?.texte_retenu
+    texteRetenu: dejaValide?.texte_retenu,
+    documents: await documentsPour(c.env.DB, component.dossier_id)
   });
 
   const etat = fiche.sections.find((x) => x.cle === "etat");
@@ -23144,11 +23425,14 @@ async function generateReportDocx(ctx) {
       info?.caracteristiques?.nb_ascenseurs ? `L'immeuble compte ${sansNotesInternes(String(info.caracteristiques.nb_ascenseurs))} système(s) d'ascenseur.` : null
     ])),
     titre2("1.3 Historique"),
-    body(info?.documents?.rapports_travaux === "oui" ? "Nous avons été informés des divers travaux qui ont eu lieu au cours des dernières années. Les informations sont incluses au texte." : "Aucun historique de travaux récents n'a été obtenu. Pour fin de calcul, les années de construction ou de dernière réparation consignées au relevé ont été retenues."),
+    body(info?.documents?.rapports_travaux === "oui" || (ctx.documents ?? []).some((d) => d.categorie === "rapports_travaux" || d.categorie === "carnet_entretien") ? "Nous avons été informés des divers travaux qui ont eu lieu au cours des dernières années. Les informations sont incluses au texte." : "Aucun historique de travaux récents n'a été obtenu. Pour fin de calcul, les années de construction ou de dernière réparation consignées au relevé ont été retenues."),
     titre2("1.4 Documents de références"),
     body("Voici la liste des documents qui ont été consultés pour la préparation de cette étude de fonds de prévoyance :"),
-    ...Object.entries(info?.documents ?? {}).filter(([, v]) => v === "oui").map(([k]) => puce(`${LIBELLES_DOCUMENTS[k] ?? sansNotesInternes(k.replace(/_/g, " "))};`)),
-    ...(Object.values(info?.documents ?? {}).some((v) => v === "oui") ? [] : [body("Aucun document de référence n'a été consigné comme reçu au moment de la rédaction.")]),
+    // Un document déposé au bureau se cite par son titre ; une case cochée à la
+    // fiche d'immeuble sans fichier correspondant se cite par son libellé.
+    ...(ctx.documents ?? []).map((d) => puce(`${CATEGORIES_DOCUMENTS[d.categorie] ?? "Document"} — ${sansNotesInternes(d.titre || d.filename)}${d.date_document ? ` (${sansNotesInternes(d.date_document)})` : ""};`)),
+    ...Object.entries(info?.documents ?? {}).filter(([k, v]) => v === "oui" && !(ctx.documents ?? []).some((d) => d.categorie === k)).map(([k]) => puce(`${LIBELLES_DOCUMENTS[k] ?? sansNotesInternes(k.replace(/_/g, " "))};`)),
+    ...(documentsRecus(info, ctx.documents).size ? [] : [body("Aucun document de référence n'a été consigné comme reçu au moment de la rédaction.")]),
     titre2("1.5 Données actuelles au fonds de prévoyance"),
     body(`Solde du fonds de prévoyance : ${montantMaison(dossier.current_fund_balance) ?? "non disponible"}`),
     body(`Cotisation annuelle : ${montantMaison(dossier.cotisation_annuelle) ?? "non disponible"}`),
@@ -23212,7 +23496,8 @@ async function generateReportDocx(ctx) {
   const valides = ctx.textesValides ?? {};
   const fiches = await enParallele(components2, 6, (comp) => genFicheElement(comp, dossier, apiKey, {
     exemples: exemplesPour(banque, comp),
-    texteRetenu: valides[comp.id]
+    texteRetenu: valides[comp.id],
+    documents: ctx.documents ?? []
   }));
   const parId = new Map(components2.map((c, i) => [c.id, fiches[i]]));
   const observation = [heading("4.0 Observation des éléments")];
@@ -44178,6 +44463,7 @@ async function buildReportContext(c) {
     texteMaison: await texteMaisonPour(c.env.DB, dossier.company_id),
     banque: await banquePour(c.env.DB, dossier.company_id),
     textesValides: await textesValidesPour(c.env.DB, dossier.id),
+    documents: await documentsPour(c.env.DB, dossier.id),
     engineerName: user?.name ?? "Condo Stratégis",
     signataire: user ?? null,
     apiKey: c.env.ANTHROPIC_API_KEY ?? null
@@ -44248,6 +44534,151 @@ dossiers.patch("/:id", async (c) => {
   ).bind(...values).run();
   const dossier = await c.env.DB.prepare("SELECT * FROM dossiers WHERE id = ?1").bind(id).first();
   return c.json({ ...dossier, stats: await dossierStats(c.env.DB, id) });
+});
+// ---------------------------------------------------------------------------
+// Documents du CA — /api/dossiers/:id/documents
+// Même cloisonnement que le reste des routes dossiers : getOwnedDossier filtre
+// sur company_id, un locataire ne voit jamais les documents d'un autre.
+// ---------------------------------------------------------------------------
+function documentPublic(d) {
+  let faits = [];
+  try { faits = JSON.parse(d.faits || "[]"); } catch {}
+  return {
+    id: d.id,
+    filename: d.filename,
+    content_type: d.content_type,
+    size: d.size,
+    categorie: d.categorie,
+    categorie_label: CATEGORIES_DOCUMENTS[d.categorie] ?? null,
+    categorie_manuelle: !!d.categorie_manuelle,
+    titre: d.titre,
+    date_document: d.date_document,
+    resume: d.resume,
+    faits,
+    statut: d.statut,
+    erreur: d.erreur,
+    created_at: d.created_at,
+    analysed_at: d.analysed_at
+  };
+}
+async function documentDuDossier(c) {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return { dossier: null, doc: null };
+  await assurerTableDocuments(c.env.DB);
+  const doc = await c.env.DB.prepare("SELECT * FROM dossier_documents WHERE id = ?1 AND dossier_id = ?2")
+    .bind(c.req.param("docId"), dossier.id).first();
+  return { dossier, doc };
+}
+// Lance (ou relance) la lecture du document et consigne le résultat. Une
+// catégorie choisie à la main par l'ingénieur n'est jamais écrasée.
+async function analyserEtConsigner(c, dossier, doc, buffer) {
+  let maj;
+  try {
+    const res = await analyserDocument(c.env.ANTHROPIC_API_KEY, {
+      buffer, filename: doc.filename, contentType: doc.content_type, dossier
+    });
+    maj = {
+      categorie: doc.categorie_manuelle ? doc.categorie : res.categorie,
+      titre: res.titre, date_document: res.date_document, resume: res.resume,
+      faits: JSON.stringify(res.faits), statut: "analyse", erreur: null
+    };
+  } catch (e) {
+    maj = {
+      categorie: doc.categorie ?? "autre", titre: doc.titre, date_document: doc.date_document,
+      resume: doc.resume, faits: doc.faits, statut: "erreur", erreur: String(e?.message ?? e).slice(0, 500)
+    };
+  }
+  await c.env.DB.prepare(
+    `UPDATE dossier_documents SET categorie = ?1, titre = ?2, date_document = ?3, resume = ?4, faits = ?5,
+            statut = ?6, erreur = ?7, analysed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE id = ?8`
+  ).bind(maj.categorie, maj.titre ?? null, maj.date_document ?? null, maj.resume ?? null, maj.faits ?? null, maj.statut, maj.erreur, doc.id).run();
+  return c.env.DB.prepare("SELECT * FROM dossier_documents WHERE id = ?1").bind(doc.id).first();
+}
+dossiers.get("/:id/documents", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  await assurerTableDocuments(c.env.DB);
+  const res = await c.env.DB.prepare("SELECT * FROM dossier_documents WHERE dossier_id = ?1 ORDER BY created_at DESC").bind(dossier.id).all();
+  return c.json({
+    documents: (res.results ?? []).map(documentPublic),
+    categories: CATEGORIES_DOCUMENTS
+  });
+});
+dossiers.post("/:id/documents", async (c) => {
+  const { user, dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  await assurerTableDocuments(c.env.DB);
+  const form = await c.req.formData();
+  const file = form.get("file");
+  if (!(file instanceof File)) return c.json({ error: "champ 'file' requis" }, 400);
+  const genre = typeDocument(file.name, file.type);
+  if (!genre) return c.json({ error: "format non pris en charge — déposez un PDF, un .docx, une image ou un fichier texte (un Excel peut être enregistré en PDF ou en CSV)" }, 415);
+  const buffer = await file.arrayBuffer();
+  if (buffer.byteLength === 0) return c.json({ error: "fichier vide" }, 400);
+  if (buffer.byteLength > DOC_TAILLE_MAX) return c.json({ error: "document trop volumineux (max 25 Mo)" }, 413);
+  if (genre === "image" && buffer.byteLength > DOC_IMAGE_TAILLE_MAX) return c.json({ error: "image trop volumineuse pour l'analyse (max 5 Mo)" }, 413);
+  const id = newId("doc");
+  const r2Key = `dossier-documents/${dossier.id}/${id}`;
+  await c.env.PHOTOS.put(r2Key, buffer, { httpMetadata: { contentType: file.type || "application/octet-stream" } });
+  const categorieChoisie = CATEGORIES_DOCUMENTS[form.get("categorie")] ? form.get("categorie") : null;
+  await c.env.DB.prepare(
+    `INSERT INTO dossier_documents (id, dossier_id, company_id, r2_key, filename, content_type, size, categorie, categorie_manuelle, uploaded_by)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`
+  ).bind(id, dossier.id, dossier.company_id, r2Key, file.name || "document", file.type || null, buffer.byteLength,
+    categorieChoisie, categorieChoisie ? 1 : 0, user?.id ?? null).run();
+  const doc = await c.env.DB.prepare("SELECT * FROM dossier_documents WHERE id = ?1").bind(id).first();
+  const analyse = await analyserEtConsigner(c, dossier, doc, buffer);
+  return c.json(documentPublic(analyse), 201);
+});
+dossiers.post("/:id/documents/:docId/analyse", async (c) => {
+  const { dossier, doc } = await documentDuDossier(c);
+  if (!doc) return c.json({ error: "document introuvable" }, 404);
+  const obj = await c.env.PHOTOS.get(doc.r2_key);
+  if (!obj) return c.json({ error: "fichier introuvable dans le stockage" }, 404);
+  const analyse = await analyserEtConsigner(c, dossier, doc, await obj.arrayBuffer());
+  return c.json(documentPublic(analyse));
+});
+dossiers.patch("/:id/documents/:docId", async (c) => {
+  const { doc } = await documentDuDossier(c);
+  if (!doc) return c.json({ error: "document introuvable" }, 404);
+  const body2 = await c.req.json();
+  const sets = [];
+  const valeurs = [];
+  const poser = (col, val) => { valeurs.push(val); sets.push(`${col} = ?${valeurs.length}`); };
+  if ("categorie" in body2) {
+    if (!CATEGORIES_DOCUMENTS[body2.categorie]) return c.json({ error: "catégorie inconnue" }, 400);
+    poser("categorie", body2.categorie);
+    poser("categorie_manuelle", 1);
+  }
+  if ("titre" in body2) poser("titre", String(body2.titre ?? "").trim().slice(0, 200) || null);
+  if ("date_document" in body2) poser("date_document", String(body2.date_document ?? "").trim().slice(0, 20) || null);
+  if (sets.length === 0) return c.json({ error: "aucun champ à mettre à jour" }, 400);
+  valeurs.push(doc.id);
+  await c.env.DB.prepare(`UPDATE dossier_documents SET ${sets.join(", ")} WHERE id = ?${valeurs.length}`).bind(...valeurs).run();
+  const maj = await c.env.DB.prepare("SELECT * FROM dossier_documents WHERE id = ?1").bind(doc.id).first();
+  return c.json(documentPublic(maj));
+});
+dossiers.delete("/:id/documents/:docId", async (c) => {
+  const { doc } = await documentDuDossier(c);
+  if (!doc) return c.json({ error: "document introuvable" }, 404);
+  await c.env.DB.prepare("DELETE FROM dossier_documents WHERE id = ?1").bind(doc.id).run();
+  try { await c.env.PHOTOS.delete(doc.r2_key); } catch {}
+  return c.json({ ok: true });
+});
+dossiers.get("/:id/documents/:docId/file", async (c) => {
+  const { doc } = await documentDuDossier(c);
+  if (!doc) return c.notFound();
+  const obj = await c.env.PHOTOS.get(doc.r2_key);
+  if (!obj) return c.notFound();
+  const nom = String(doc.filename || "document").replace(/["\\\r\n]/g, "_");
+  return new Response(obj.body, {
+    headers: {
+      "content-type": doc.content_type || obj.httpMetadata?.contentType || "application/octet-stream",
+      "content-disposition": `inline; filename*=UTF-8''${encodeURIComponent(nom)}`,
+      "cache-control": "private, max-age=3600"
+    }
+  });
 });
 const photos = new Hono();
 photos.get("/:id/file", async (c) => {
