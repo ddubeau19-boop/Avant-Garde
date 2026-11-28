@@ -1566,7 +1566,73 @@ async function basculerPhotoRapport(id) {
   }
 }
 
+// Visionneuse plein écran des photos de la fiche. Montée hors de #app pour
+// qu'un render() ne l'efface pas ; elle lit state.reviewPhotos à chaque vue.
+let visionneuse = null;
+function ouvrirVisionneuse(id) {
+  const idx = state.reviewPhotos.findIndex(p => p.id === id);
+  if (idx < 0) return;
+  if (!visionneuse) {
+    const el = document.createElement('div');
+    el.className = 'visionneuse';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-modal', 'true');
+    el.setAttribute('aria-label', 'Photo en grand');
+    el.innerHTML = `
+      <button type="button" class="visionneuse-fermer" data-v="fermer" aria-label="Fermer">&times;</button>
+      <button type="button" class="visionneuse-nav prec" data-v="prec" aria-label="Photo précédente">&#8249;</button>
+      <figure class="visionneuse-cadre"><img alt=""><figcaption></figcaption></figure>
+      <button type="button" class="visionneuse-nav suiv" data-v="suiv" aria-label="Photo suivante">&#8250;</button>`;
+    el.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-v]');
+      if (b) {
+        const v = b.getAttribute('data-v');
+        if (v === 'fermer') fermerVisionneuse();
+        else deplacerVisionneuse(v === 'prec' ? -1 : 1);
+        return;
+      }
+      if (!e.target.closest('img')) fermerVisionneuse();
+    });
+    visionneuse = { el, idx: 0, retour: null };
+  }
+  visionneuse.idx = idx;
+  visionneuse.retour = document.activeElement;
+  document.body.appendChild(visionneuse.el);
+  document.addEventListener('keydown', toucheVisionneuse);
+  peindreVisionneuse();
+  visionneuse.el.querySelector('.visionneuse-fermer').focus();
+}
+function peindreVisionneuse() {
+  const photos = state.reviewPhotos;
+  if (!visionneuse || !photos.length) { fermerVisionneuse(); return; }
+  visionneuse.idx = (visionneuse.idx + photos.length) % photos.length;
+  const p = photos[visionneuse.idx];
+  visionneuse.el.querySelector('img').src = p.url;
+  visionneuse.el.querySelector('figcaption').textContent =
+    `${p.tag}${p.au_rapport ? ' · au rapport' : ''} — ${visionneuse.idx + 1} / ${photos.length}`;
+  visionneuse.el.querySelectorAll('.visionneuse-nav').forEach(b => { b.hidden = photos.length < 2; });
+}
+function deplacerVisionneuse(pas) {
+  if (!visionneuse) return;
+  visionneuse.idx += pas;
+  peindreVisionneuse();
+}
+function toucheVisionneuse(e) {
+  if (e.key === 'Escape') { e.preventDefault(); fermerVisionneuse(); }
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); deplacerVisionneuse(-1); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); deplacerVisionneuse(1); }
+}
+function fermerVisionneuse() {
+  if (!visionneuse || !visionneuse.el.isConnected) return;
+  document.removeEventListener('keydown', toucheVisionneuse);
+  visionneuse.el.remove();
+  const r = visionneuse.retour;
+  visionneuse.retour = null;
+  if (r && r.isConnected && r.focus) r.focus();
+}
+
 function revokeReviewPhotos() {
+  fermerVisionneuse();
   state.photoRapportErreur = null;
   state.photoMenu = null;
   state.photoNote = null;
@@ -4156,7 +4222,7 @@ function renderReviewIA() {
             ${photosLoading ? spinnerBlock('Chargement des photos…') : (photos.length > 0 ? `
             ${photosRapportNoteHtml(photos)}
             <div class="rvia-photos-grid">
-              ${photos.map(p => `<div class="rvia-photo ${p.au_rapport ? 'au-rapport' : ''}"><img src="${p.url}" alt=""><div class="rvia-photo-tag">${escapeHtml(p.tag)}</div>
+              ${photos.map(p => `<div class="rvia-photo ${p.au_rapport ? 'au-rapport' : ''}"><button type="button" class="rvia-photo-zoom" data-action="photo-zoom" data-id="${p.id}" title="Voir en grand" aria-label="Voir la photo en grand"><img src="${p.url}" alt=""></button><div class="rvia-photo-tag">${escapeHtml(p.tag)}</div>
                 <button class="rvia-photo-star" data-action="photo-rapport" data-id="${p.id}" title="${p.au_rapport ? 'Retirer du rapport' : 'Mettre au rapport'}" aria-pressed="${p.au_rapport ? 'true' : 'false'}"><i data-lucide="star" style="width:14px;height:14px"></i></button>
                 <button class="rvia-photo-menu" data-action="photo-menu" data-id="${p.id}" title="Déplacer ou retirer cette photo" aria-label="Déplacer ou retirer cette photo"><i data-lucide="more-horizontal" style="width:14px;height:14px"></i></button></div>`).join('')}
             </div>
@@ -4631,6 +4697,9 @@ function initEvents() {
         break;
       case 'rv-skip':
         rvSkip();
+        break;
+      case 'photo-zoom':
+        ouvrirVisionneuse(btn.getAttribute('data-id'));
         break;
       case 'photo-menu':
         state.photoMenu = btn.getAttribute('data-id') || null;
