@@ -44256,6 +44256,246 @@ photos.get("/:id/file", async (c) => {
     }
   });
 });
+// ============================================================================
+// PHOTOS EN RAFALE
+// ----------------------------------------------------------------------------
+// Sur le terrain, l'ingénieur mitraille sans s'arrêter à chaque composante :
+// les photos tombent dans un bac propre au dossier (photos_rafale), sans
+// composante. Une fois la rafale terminée, l'IA propose une composante pour
+// chaque photo ; rien n'est rattaché tant que l'ingénieur n'a pas confirmé.
+// Une photo confirmée passe dans `photos` avec le même id et la même clé R2 :
+// aucun octet n'est recopié, et le cache d'aperçus du client reste valide.
+//
+// La table est créée à la volée : le déploiement part automatiquement du tronc
+// et rien n'exécute schema.sql sur la production. CREATE … IF NOT EXISTS est
+// idempotent, la promesse est mémorisée par isolat et oubliée en cas d'échec.
+// ============================================================================
+const RAFALE_DDL = [
+  `CREATE TABLE IF NOT EXISTS photos_rafale (
+    id                     TEXT PRIMARY KEY,
+    dossier_id             TEXT NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+    r2_key                 TEXT NOT NULL,
+    created_by             TEXT REFERENCES users(id),
+    suggested_component_id TEXT,
+    suggestion_confiance   INTEGER,
+    suggestion_raison      TEXT,
+    suggested_at           TEXT,
+    created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  )`,
+  "CREATE INDEX IF NOT EXISTS idx_photos_rafale_dossier ON photos_rafale(dossier_id)"
+];
+let rafaleTablePrete = null;
+function assurerTableRafale(db) {
+  if (!rafaleTablePrete) {
+    rafaleTablePrete = db.batch(RAFALE_DDL.map((sql) => db.prepare(sql))).catch((e) => {
+      rafaleTablePrete = null;
+      throw e;
+    });
+  }
+  return rafaleTablePrete;
+}
+// Au-delà, une requête d'association ferait trop d'appels sortants pour un
+// seul Worker (R2 + modèle par photo) : le client découpe la rafale en lots.
+const RAFALE_LOT_MAX = 6;
+const RAFALE_TAILLE_MAX = 4.5 * 1024 * 1024; // l'API refuse une image de plus de 5 Mo en base64
+async function getOwnedRafalePhoto(c, id) {
+  const user = await getCurrentUser(c);
+  if (!user) return null;
+  await assurerTableRafale(c.env.DB);
+  return await c.env.DB.prepare(
+    `SELECT r.* FROM photos_rafale r
+       JOIN dossiers d ON d.id = r.dossier_id
+       WHERE r.id = ?1 AND d.company_id = ?2`
+  ).bind(id, user.company_id).first() ?? null;
+}
+async function listerRafale(db, dossierId) {
+  await assurerTableRafale(db);
+  const rows = await db.prepare(
+    "SELECT * FROM photos_rafale WHERE dossier_id = ?1 ORDER BY created_at ASC"
+  ).bind(dossierId).all();
+  return rows.results;
+}
+// Une ligne par composante, numérotée : le modèle répond par le numéro, jamais
+// par un identifiant qu'il pourrait recopier de travers.
+function catalogueComposantes(comps) {
+  return comps.map((cmp, i) => {
+    const bits = [CATEGORIES[cmp.cat]?.label ?? "Autres", cmp.name];
+    if (cmp.uniformat_code) bits.push(cmp.uniformat_code);
+    const precisions = [cmp.variante, cmp.position, cmp.emplacement].filter(Boolean).join(", ");
+    if (precisions) bits.push(precisions);
+    return `${i + 1}. ${bits.join(" — ")}`;
+  }).join("\n");
+}
+async function proposerComposante(apiKey, image, comps, catalogue) {
+  if (!apiKey) return { componentId: null, confiance: null, raison: "Association automatique indisponible (clé IA absente)." };
+  const content = [
+    { type: "image", source: { type: "base64", media_type: image.mediaType, data: image.base64 } },
+    {
+      type: "text",
+      text: `Photo prise lors de la visite d'un immeuble en copropriété (étude de fonds de prévoyance / plan de gestion de l'actif).
+Voici l'inventaire des composantes du dossier :
+
+${catalogue}
+
+À quelle composante de cette liste cette photo se rapporte-t-elle ? Choisis l'élément principal
+qu'elle documente (pas un détail d'arrière-plan). Si aucune composante ne correspond, réponds null.
+
+Réponds UNIQUEMENT avec un objet JSON :
+{"composante": numéro de la liste ou null, "confiance": entier de 0 à 100, "raison": "ce que montre la photo et pourquoi ce choix, une phrase"}`
+    }
+  ];
+  try {
+    const text = await callClaude(apiKey, { content, maxTokens: 300 });
+    const parsed = extractJson(text);
+    const n = Number.parseInt(parsed?.composante, 10);
+    const cmp = Number.isInteger(n) && n >= 1 && n <= comps.length ? comps[n - 1] : null;
+    let confiance = Number.parseInt(parsed?.confiance, 10);
+    confiance = Number.isFinite(confiance) ? Math.max(0, Math.min(100, confiance)) : null;
+    const raison = typeof parsed?.raison === "string" ? parsed.raison.trim().slice(0, 400) : "";
+    return { componentId: cmp?.id ?? null, confiance: cmp ? confiance : null, raison };
+  } catch (e) {
+    return { componentId: null, confiance: null, raison: "L'IA n'a pas pu analyser cette photo — associez-la manuellement." };
+  }
+}
+dossiers.get("/:id/rafale", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  return c.json(await listerRafale(c.env.DB, dossier.id));
+});
+dossiers.post("/:id/rafale", async (c) => {
+  const { user, dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  await assurerTableRafale(c.env.DB);
+  const form = await c.req.formData();
+  const file = form.get("file");
+  if (!(file instanceof File)) return c.json({ error: "champ 'file' requis" }, 400);
+  if (file.type && !file.type.startsWith("image/")) return c.json({ error: "seules les images sont acceptées" }, 400);
+  const id = newId("pho");
+  const ext = file.type === "image/png" ? "png" : "jpg";
+  const r2Key = `photos/rafale/${dossier.id}/${id}.${ext}`;
+  await c.env.PHOTOS.put(r2Key, await file.arrayBuffer(), {
+    httpMetadata: { contentType: file.type || "image/jpeg" }
+  });
+  await c.env.DB.prepare(
+    "INSERT INTO photos_rafale (id, dossier_id, r2_key, created_by) VALUES (?1, ?2, ?3, ?4)"
+  ).bind(id, dossier.id, r2Key, user.id).run();
+  const row = await c.env.DB.prepare("SELECT * FROM photos_rafale WHERE id = ?1").bind(id).first();
+  return c.json(row, 201);
+});
+// Propose une composante pour un lot de photos de la rafale. Sans photoIds,
+// traite les premières photos encore sans proposition. Les propositions sont
+// consignées : fermer l'app entre l'analyse et la confirmation ne les perd pas.
+dossiers.post("/:id/rafale/associer", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  let body2 = {};
+  try { body2 = await c.req.json(); } catch {}
+  const enAttente = await listerRafale(c.env.DB, dossier.id);
+  let lot;
+  if (Array.isArray(body2.photoIds) && body2.photoIds.length) {
+    const voulus = new Set(body2.photoIds.map(String));
+    lot = enAttente.filter((p) => voulus.has(p.id));
+  } else {
+    lot = enAttente.filter((p) => !p.suggested_at);
+  }
+  lot = lot.slice(0, RAFALE_LOT_MAX);
+  const comps = (await c.env.DB.prepare(
+    "SELECT * FROM components WHERE dossier_id = ?1 ORDER BY sort_order ASC, created_at ASC"
+  ).bind(dossier.id).all()).results;
+  if (!comps.length) return c.json({ error: "aucune composante dans ce dossier" }, 400);
+  const catalogue = catalogueComposantes(comps);
+  const propositions = await enParallele(lot, 3, async (photo) => {
+    const obj = await c.env.PHOTOS.get(photo.r2_key);
+    let prop;
+    if (!obj) {
+      prop = { componentId: null, confiance: null, raison: "Fichier de la photo introuvable." };
+    } else {
+      const buf = await obj.arrayBuffer();
+      prop = buf.byteLength > RAFALE_TAILLE_MAX
+        ? { componentId: null, confiance: null, raison: "Photo trop lourde pour l'analyse — associez-la manuellement." }
+        : await proposerComposante(c.env.ANTHROPIC_API_KEY, {
+          base64: arrayBufferToBase64(buf),
+          mediaType: obj.httpMetadata?.contentType ?? "image/jpeg"
+        }, comps, catalogue);
+    }
+    return { photoId: photo.id, ...prop };
+  });
+  if (propositions.length) {
+    const stmt = c.env.DB.prepare(
+      `UPDATE photos_rafale SET suggested_component_id = ?1, suggestion_confiance = ?2, suggestion_raison = ?3,
+         suggested_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?4`
+    );
+    await c.env.DB.batch(propositions.map((p) => stmt.bind(p.componentId, p.confiance, p.raison, p.photoId)));
+  }
+  const restantes = (await listerRafale(c.env.DB, dossier.id)).filter((p) => !p.suggested_at).length;
+  return c.json({ propositions, restantes });
+});
+// Rattache les photos confirmées par l'ingénieur. Seules les composantes du
+// même dossier sont acceptées ; une affectation invalide est ignorée et
+// signalée, la photo reste dans la rafale.
+dossiers.post("/:id/rafale/confirmer", async (c) => {
+  const { dossier } = await getOwnedDossier(c, c.req.param("id"));
+  if (!dossier) return c.json({ error: "dossier introuvable" }, 404);
+  let body2 = {};
+  try { body2 = await c.req.json(); } catch {}
+  const affectations = Array.isArray(body2.affectations) ? body2.affectations : [];
+  if (!affectations.length) return c.json({ error: "aucune affectation" }, 400);
+  const enAttente = new Map((await listerRafale(c.env.DB, dossier.id)).map((p) => [p.id, p]));
+  const comps = (await c.env.DB.prepare("SELECT id FROM components WHERE dossier_id = ?1").bind(dossier.id).all()).results;
+  const compIds = new Set(comps.map((x) => x.id));
+  const valides = [];
+  const ignorees = [];
+  const vues = new Set();
+  for (const a of affectations) {
+    const photo = enAttente.get(String(a?.photoId));
+    const componentId = String(a?.componentId ?? "");
+    if (!photo || !compIds.has(componentId) || vues.has(photo.id)) { ignorees.push(a?.photoId ?? null); continue; }
+    vues.add(photo.id);
+    valides.push({ photo, componentId });
+  }
+  if (!valides.length) return c.json({ ajoutees: [], ignorees }, 400);
+  // Étiquettes dans la suite de celles déjà posées sur la composante.
+  const compteurs = new Map();
+  const touchees = [...new Set(valides.map((v) => v.componentId))];
+  for (const cid of touchees) {
+    const n = await c.env.DB.prepare("SELECT COUNT(*) AS n FROM photos WHERE component_id = ?1").bind(cid).first();
+    compteurs.set(cid, n?.n ?? 0);
+  }
+  const inserer = c.env.DB.prepare("INSERT INTO photos (id, component_id, r2_key, tag, created_at) VALUES (?1, ?2, ?3, ?4, ?5)");
+  const retirer = c.env.DB.prepare("DELETE FROM photos_rafale WHERE id = ?1");
+  const stmts = [];
+  const ajoutees = [];
+  for (const { photo, componentId } of valides) {
+    const n = compteurs.get(componentId);
+    compteurs.set(componentId, n + 1);
+    const tag = TAG_ORDER[n] ?? `Photo ${n + 1}`;
+    stmts.push(inserer.bind(photo.id, componentId, photo.r2_key, tag, photo.created_at));
+    stmts.push(retirer.bind(photo.id));
+    ajoutees.push({ id: photo.id, component_id: componentId, r2_key: photo.r2_key, tag, created_at: photo.created_at });
+  }
+  await c.env.DB.batch(stmts);
+  return c.json({ ajoutees, ignorees });
+});
+const rafale = new Hono();
+rafale.get("/:id/file", async (c) => {
+  const photo = await getOwnedRafalePhoto(c, c.req.param("id"));
+  if (!photo) return c.notFound();
+  const obj = await c.env.PHOTOS.get(photo.r2_key);
+  if (!obj) return c.notFound();
+  return new Response(obj.body, {
+    headers: {
+      "content-type": obj.httpMetadata?.contentType ?? "image/jpeg",
+      "cache-control": "private, max-age=86400"
+    }
+  });
+});
+rafale.delete("/:id", async (c) => {
+  const photo = await getOwnedRafalePhoto(c, c.req.param("id"));
+  if (!photo) return c.json({ error: "photo introuvable" }, 404);
+  await c.env.DB.prepare("DELETE FROM photos_rafale WHERE id = ?1").bind(photo.id).run();
+  try { await c.env.PHOTOS.delete(photo.r2_key); } catch {}
+  return c.json({ ok: true });
+});
 globalThis.process = _process;
 globalThis.console = workerdConsole;
 const app = new Hono();
@@ -44272,6 +44512,7 @@ app.route("/api/companies", companies);
 app.route("/api/dossiers", dossiers);
 app.route("/api/components", components);
 app.route("/api/photos", photos);
+app.route("/api/rafale", rafale);
 app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 const index = {
   fetch: app.fetch

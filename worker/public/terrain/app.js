@@ -129,7 +129,7 @@ const IMM_ENTRETIENS = [
 const fmtCAD = new Intl.NumberFormat('fr-CA', { style: 'currency', currency: 'CAD', maximumFractionDigits: 0 });
 
 const state = {
-  screen: 'loading', // loading | login | dossiers | accueil | immeuble | liste | fiche | synthese
+  screen: 'loading', // loading | login | dossiers | accueil | immeuble | liste | fiche | synthese | rafale
   token: null,
   user: null,
   online: navigator.onLine,
@@ -171,6 +171,9 @@ const state = {
   projectionLoading: false,
   downloadingDocx: false,
   downloadingXlsx: false,
+
+  rafale: null,          // voir rafaleReset()
+  rafaleReturn: null,    // écran à retrouver en quittant la rafale
 };
 
 try { state.token = localStorage.getItem(TOKEN_KEY) || null; } catch (e) { state.token = null; }
@@ -329,6 +332,7 @@ function logout() {
     activeComponent: null, activeId: null, projection: null, error: null,
     batiment: {}, naChosen: {}, loginError: null, screen: 'login',
   });
+  rafaleReset();
   render();
 }
 
@@ -373,9 +377,11 @@ async function selectDossier(id) {
     state.batiment = parseJsonObject(dossier.batiment_info);
     state.naChosen = {};
     state.filter = 'all'; state.search = '';
+    rafaleReset();
     state.screen = 'accueil';
     render();
     loadProjection(id);
+    loadRafale(id);
   } catch (e) {
     if (e.message !== 'SESSION_EXPIRED') {
       state.error = friendlyError(e);
@@ -900,6 +906,248 @@ function computeDecades(projection) {
 }
 
 /* ============================================================
+   Photos en rafale
+   ------------------------------------------------------------
+   L'ingénieur mitraille sans choisir de composante ; les photos
+   s'accumulent dans le bac du dossier. Quand la rafale est finie,
+   l'IA propose une composante par photo, l'ingénieur ajuste puis
+   confirme : seules les photos confirmées sont rattachées.
+   ============================================================ */
+
+const RAFALE_DIM_MAX = 1600;   // px, plus grand côté — assez pour l'analyse, léger à envoyer
+const RAFALE_QUALITE = 0.82;
+
+function rafaleReset() {
+  state.rafale = {
+    photos: [], loaded: false, queue: [], uploading: false, failed: 0,
+    revue: false, associating: false, progress: null, selections: {}, confirming: false,
+  };
+}
+rafaleReset();
+
+function rafalePending() {
+  return state.rafale.photos.length;
+}
+
+async function loadRafale(dossierId) {
+  try {
+    const rows = await apiJson(`/api/dossiers/${dossierId}/rafale`);
+    if (!state.dossier || state.dossier.id !== dossierId) return;
+    state.rafale.photos = rows || [];
+    state.rafale.loaded = true;
+    render();
+  } catch (e) { /* le bac reste vide ; rien de bloquant pour la visite */ }
+}
+
+function openRafale() {
+  state.rafaleReturn = state.screen === 'rafale' ? (state.rafaleReturn || 'accueil') : state.screen;
+  state.screen = 'rafale';
+  const ph = state.rafale.photos;
+  state.rafale.revue = ph.length > 0 && ph.every(p => p.suggested_at);
+  if (state.rafale.revue) initRafaleSelections();
+  window.scrollTo(0, 0);
+  render();
+  loadRafaleBlobs(ph);
+}
+
+function closeRafale() {
+  state.screen = state.rafaleReturn || 'accueil';
+  render();
+}
+
+async function loadRafaleBlobs(photos) {
+  for (const p of photos) {
+    if (state.photoBlobUrls[p.id]) continue;
+    try {
+      const res = await apiFetch(`/api/rafale/${p.id}/file`);
+      if (!res.ok) continue;
+      state.photoBlobUrls[p.id] = URL.createObjectURL(await res.blob());
+      render();
+    } catch (e) { /* aperçu manquant : la photo reste utilisable */ }
+  }
+}
+
+// Réduit la photo avant l'envoi : une photo de téléphone (4-8 Mo) dépasse la
+// limite d'image du modèle et met du temps à partir sur un réseau de chantier.
+async function compresserImage(file) {
+  try {
+    if (!window.createImageBitmap) return file;
+    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const ratio = Math.min(1, RAFALE_DIM_MAX / Math.max(bmp.width, bmp.height));
+    const w = Math.round(bmp.width * ratio), h = Math.round(bmp.height * ratio);
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    canvas.getContext('2d').drawImage(bmp, 0, 0, w, h);
+    if (bmp.close) bmp.close();
+    const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', RAFALE_QUALITE));
+    return blob || file;
+  } catch (e) {
+    return file;
+  }
+}
+
+// Les champs fichier vivent hors de #app : render() remplace tout le DOM de
+// l'app, et un envoi qui se termine pendant que l'appareil photo est ouvert
+// détruirait le champ — la photo suivante serait perdue sans un mot.
+function rafaleInput(id, camera) {
+  let input = document.getElementById(id);
+  if (!input) {
+    input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.id = id;
+    input.style.display = 'none';
+    if (camera) input.setAttribute('capture', 'environment');
+    else input.multiple = true;
+    input.addEventListener('change', onRafaleFiles);
+    document.body.appendChild(input);
+  }
+  return input;
+}
+
+function triggerRafaleInput(camera) {
+  if (!state.online) { showToast('Hors connexion : prise de photo indisponible.'); return; }
+  rafaleInput(camera ? 'rafaleCameraInput' : 'rafaleGalleryInput', camera).click();
+}
+
+function onRafaleFiles(e) {
+  const files = Array.from(e.target.files || []);
+  e.target.value = '';
+  if (!files.length || !state.dossier) return;
+  state.rafale.queue.push(...files);
+  state.rafale.revue = false;
+  render();
+  pumpRafaleQueue();
+}
+
+async function pumpRafaleQueue() {
+  if (state.rafale.uploading) return;
+  state.rafale.uploading = true;
+  const dossierId = state.dossier && state.dossier.id;
+  while (state.rafale.queue.length && dossierId && state.dossier && state.dossier.id === dossierId) {
+    const file = state.rafale.queue[0];
+    render();
+    try {
+      const blob = await compresserImage(file);
+      const fd = new FormData();
+      fd.append('file', blob, 'rafale.jpg');
+      const res = await apiFetch(`/api/dossiers/${dossierId}/rafale`, { method: 'POST', body: fd });
+      let data = null;
+      try { data = await res.json(); } catch (e2) {}
+      if (!res.ok) throw new Error((data && data.error) || 'Envoi de la photo échoué.');
+      state.photoBlobUrls[data.id] = URL.createObjectURL(blob);
+      state.rafale.photos.push(data);
+    } catch (e) {
+      if (e.message === 'SESSION_EXPIRED') break;
+      state.rafale.failed++;
+      state.error = friendlyError(e);
+    }
+    state.rafale.queue.shift();
+  }
+  state.rafale.uploading = false;
+  render();
+}
+
+async function deleteRafalePhoto(id) {
+  if (!window.confirm('Supprimer cette photo de la rafale ?')) return;
+  if (!state.online) { showToast('Hors connexion : suppression indisponible.'); return; }
+  try {
+    await apiJson(`/api/rafale/${id}`, { method: 'DELETE' });
+    state.rafale.photos = state.rafale.photos.filter(p => p.id !== id);
+    delete state.rafale.selections[id];
+    if (!state.rafale.photos.length) state.rafale.revue = false;
+    render();
+  } catch (e) {
+    if (e.message !== 'SESSION_EXPIRED') { state.error = friendlyError(e); render(); }
+  }
+}
+
+function initRafaleSelections() {
+  const known = new Set(state.components.map(c => c.id));
+  const sel = {};
+  for (const p of state.rafale.photos) {
+    if (p.id in state.rafale.selections) sel[p.id] = state.rafale.selections[p.id];
+    else sel[p.id] = (p.suggested_component_id && known.has(p.suggested_component_id)) ? p.suggested_component_id : '';
+  }
+  state.rafale.selections = sel;
+}
+
+// Les lots sont petits côté serveur (quelques photos par requête) : on boucle
+// jusqu'à ce que toutes les photos aient une proposition, en affichant l'avancement.
+async function associerRafale() {
+  const r = state.rafale;
+  if (r.associating || !state.dossier) return;
+  if (!state.online) { showToast("Association indisponible hors connexion."); return; }
+  if (r.uploading || r.queue.length) { showToast('Attendez la fin de l’envoi des photos.'); return; }
+  const dossierId = state.dossier.id;
+  const total = r.photos.filter(p => !p.suggested_at).length;
+  r.associating = true; r.progress = { done: 0, total }; state.error = null;
+  render();
+  try {
+    let garde = 0;
+    while (total > 0 && garde++ < 100) {
+      const data = await apiJson(`/api/dossiers/${dossierId}/rafale/associer`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      });
+      const props = (data && data.propositions) || [];
+      const now = new Date().toISOString();
+      for (const pr of props) {
+        const p = r.photos.find(x => x.id === pr.photoId);
+        if (!p) continue;
+        p.suggested_component_id = pr.componentId;
+        p.suggestion_confiance = pr.confiance;
+        p.suggestion_raison = pr.raison;
+        p.suggested_at = now;
+        delete r.selections[p.id];   // la nouvelle proposition remplace un choix antérieur
+      }
+      r.progress = { done: Math.min(total, r.progress.done + props.length), total };
+      render();
+      if (!props.length || !data.restantes) break;
+    }
+    initRafaleSelections();
+    r.revue = true;
+    window.scrollTo(0, 0);
+  } catch (e) {
+    if (e.message !== 'SESSION_EXPIRED') state.error = friendlyError(e);
+  } finally {
+    r.associating = false; r.progress = null; render();
+  }
+}
+
+async function confirmerRafale() {
+  const r = state.rafale;
+  if (r.confirming || !state.dossier) return;
+  if (!state.online) { showToast('Hors connexion : impossible de confirmer.'); return; }
+  const affectations = r.photos
+    .filter(p => r.selections[p.id])
+    .map(p => ({ photoId: p.id, componentId: r.selections[p.id] }));
+  if (!affectations.length) { showToast('Choisissez une composante pour au moins une photo.'); return; }
+  r.confirming = true; state.error = null; render();
+  try {
+    const data = await apiJson(`/api/dossiers/${state.dossier.id}/rafale/confirmer`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ affectations }),
+    });
+    const ajoutees = (data && data.ajoutees) || [];
+    const parComp = {};
+    for (const a of ajoutees) parComp[a.component_id] = (parComp[a.component_id] || 0) + 1;
+    const ids = new Set(ajoutees.map(a => a.id));
+    r.photos = r.photos.filter(p => !ids.has(p.id));
+    for (const id of ids) delete r.selections[id];
+    state.components = state.components.map(c => (parComp[c.id]
+      ? Object.assign({}, c, { photos: (typeof c.photos === 'number' ? c.photos : (c.photos || []).length) + parComp[c.id] })
+      : c));
+    const nComp = Object.keys(parComp).length;
+    showToast(`${ajoutees.length} photo${ajoutees.length > 1 ? 's' : ''} ajoutée${ajoutees.length > 1 ? 's' : ''} à ${nComp} composante${nComp > 1 ? 's' : ''}.`);
+    if (!r.photos.length) { r.revue = false; closeRafale(); }
+  } catch (e) {
+    if (e.message !== 'SESSION_EXPIRED') state.error = friendlyError(e);
+  } finally {
+    r.confirming = false; render();
+  }
+}
+
+/* ============================================================
    Reports
    ============================================================ */
 
@@ -971,6 +1219,7 @@ function bodyForScreen() {
     case 'liste': return listeHtml();
     case 'fiche': return ficheHtml();
     case 'synthese': return syntheseHtml();
+    case 'rafale': return rafaleHtml();
     case 'loading':
     default: return loadingHtml();
   }
@@ -1090,6 +1339,7 @@ function accueilHtml() {
       </div>
       <i data-lucide="chevron-right" class="go"></i>
     </button>
+    ${rafaleNavCardHtml()}
     <div class="ai-banner">
       <div class="icon"><i data-lucide="sparkles"></i></div>
       <div>
@@ -1240,7 +1490,7 @@ function listeHtml() {
     <div class="list-body">
       ${groupsHtml || `<div class="empty-state">Aucune composante ne correspond à ce filtre.</div>`}
     </div>
-    <div class="bottom-bar"><button class="btn-dark" data-action="go-synth"><i data-lucide="flag"></i>Terminer la visite</button></div>
+    <div class="bottom-bar"><button class="btn-rafale" data-action="go-rafale" aria-label="Photos en rafale"><i data-lucide="camera"></i>${rafalePending() ? `<span class="n">${rafalePending()}</span>` : ''}</button><button class="btn-dark" data-action="go-synth"><i data-lucide="flag"></i>Terminer la visite</button></div>
   </div>`;
 }
 
@@ -1474,6 +1724,143 @@ function aiResultHtml(r, c) {
   </div>`;
 }
 
+/* ---------- Photos en rafale ---------- */
+
+function rafaleNavCardHtml() {
+  const n = rafalePending();
+  return `<button class="nav-card" data-action="go-rafale">
+      <div class="icon ${n ? 'accent' : ''}"><i data-lucide="camera"></i></div>
+      <div class="mid">
+        <div class="t">Photos en rafale${n ? ` · ${n}` : ''}</div>
+        <div class="s">${n ? `${n} photo${n > 1 ? 's' : ''} à associer à une composante` : "Photographiez sans choisir la composante — l'IA proposera l'association"}</div>
+      </div>
+      <i data-lucide="chevron-right" class="go"></i>
+    </button>`;
+}
+
+function rafaleSyntheseHtml() {
+  const n = rafalePending();
+  if (!n) return '';
+  return `<div class="coverage-card rafale-synth">
+    <div class="coverage-hdr">
+      <div class="row"><i data-lucide="images"></i><span>${n} photo${n > 1 ? 's' : ''} en rafale non associée${n > 1 ? 's' : ''}</span></div>
+      <div class="body">L'IA propose une composante pour chacune ; vous confirmez avant l'ajout.</div>
+    </div>
+    <button class="coverage-item" data-action="go-rafale">
+      <i data-lucide="sparkles"></i>
+      <div class="mid"><div class="n">Associer les photos</div></div>
+      <span class="go">Ouvrir →</span>
+    </button>
+  </div>`;
+}
+
+function rafaleSelectHtml(p) {
+  const cur = state.rafale.selections[p.id] || '';
+  const groups = {};
+  for (const c of state.components) {
+    const k = CATS[c.cat] ? c.cat : 'autres';
+    (groups[k] = groups[k] || []).push(c);
+  }
+  const order = Object.keys(CATS).concat(['autres']).filter(k => groups[k]);
+  const opts = order.map(k => {
+    const label = k === 'autres' ? CAT_AUTRES.label : CATS[k].label;
+    return `<optgroup label="${esc(label)}">${groups[k].map(c => {
+      const f = facetSuffix(c);
+      return `<option value="${esc(c.id)}" ${cur === c.id ? 'selected' : ''}>${esc(c.name)}${f ? ' · ' + esc(f) : ''}</option>`;
+    }).join('')}</optgroup>`;
+  }).join('');
+  return `<select class="rafale-select ${cur ? 'on' : ''}" data-role="rafale-select" data-id="${esc(p.id)}">
+    <option value="" ${cur ? '' : 'selected'}>— Ne pas associer pour l’instant —</option>${opts}
+  </select>`;
+}
+
+function rafaleThumbHtml(p, big) {
+  const url = state.photoBlobUrls[p.id];
+  return `<div class="rafale-thumb ${big ? 'big' : ''} ${url ? '' : 'loading'}">
+    ${url ? `<img src="${url}" alt="">` : `<i data-lucide="loader-2"></i>`}
+    <button class="rafale-del" data-action="rafale-del" data-id="${esc(p.id)}" aria-label="Supprimer la photo"><i data-lucide="x"></i></button>
+  </div>`;
+}
+
+function rafaleHtml() {
+  const r = state.rafale;
+  const d = state.dossier;
+  if (!d) return loadingHtml();
+  const n = r.photos.length;
+  const enCours = r.queue.length;
+  const back = `<button class="hdr-back" data-action="rafale-close"><i data-lucide="chevron-left"></i>${state.rafaleReturn === 'liste' ? 'Composantes' : state.rafaleReturn === 'synthese' ? 'Synthèse' : 'Dossier'}</button>`;
+
+  if (r.revue) {
+    const byId = new Map(state.components.map(c => [c.id, c]));
+    const nChoisies = r.photos.filter(p => r.selections[p.id]).length;
+    const cards = r.photos.map(p => {
+      const sug = p.suggested_component_id ? byId.get(p.suggested_component_id) : null;
+      const conf = p.suggestion_confiance;
+      const faible = sug && conf != null && conf < 60;
+      const sel = r.selections[p.id] || '';
+      const modifie = sug && sel && sel !== sug.id;
+      let badge;
+      if (!sug) badge = `<span class="rafale-badge none">Aucune proposition</span>`;
+      else if (modifie) badge = `<span class="rafale-badge edit">Modifié</span>`;
+      else badge = `<span class="rafale-badge ${faible ? 'low' : 'ok'}"><i data-lucide="sparkles"></i>${conf != null ? conf + ' %' : 'IA'}${faible ? ' · à vérifier' : ''}</span>`;
+      return `<div class="rafale-card">
+        ${rafaleThumbHtml(p, true)}
+        <div class="rafale-card-body">
+          <div class="rafale-card-top">${badge}</div>
+          ${sug ? `<div class="rafale-sug">Proposé : <b>${esc(sug.name)}</b></div>` : ''}
+          ${p.suggestion_raison ? `<div class="rafale-raison">${esc(p.suggestion_raison)}</div>` : ''}
+          ${rafaleSelectHtml(p)}
+        </div>
+      </div>`;
+    }).join('');
+    return `
+    <div class="scr-rafale">
+      <div class="hdr">
+        <div class="hdr-row">${back}<span class="hdr-count">${nChoisies}/${n}</span></div>
+        <h2>Associer les photos</h2>
+        <div class="hdr-sub">Vérifiez la composante proposée par l'IA pour chaque photo, corrigez au besoin, puis confirmez.</div>
+      </div>
+      <div class="rafale-body">
+        ${cards || '<div class="empty-state">Aucune photo en attente.</div>'}
+        <button class="btn-outline" data-action="rafale-reprendre"><i data-lucide="camera"></i>Reprendre des photos</button>
+      </div>
+      <div class="fiche-bottom">
+        <button class="btn-cta" data-action="rafale-confirmer" ${r.confirming || !nChoisies || !state.online ? 'disabled' : ''}>
+          <i data-lucide="${r.confirming ? 'loader-2' : 'check'}" class="${r.confirming ? 'spin' : ''}"></i>${r.confirming ? 'Ajout en cours…' : `Confirmer ${nChoisies} association${nChoisies > 1 ? 's' : ''}`}
+        </button>
+      </div>
+    </div>`;
+  }
+
+  const thumbs = r.photos.map(p => rafaleThumbHtml(p, false)).join('')
+    + r.queue.map(() => `<div class="rafale-thumb loading"><i data-lucide="loader-2"></i></div>`).join('');
+  const busy = r.uploading || enCours > 0;
+  const prog = r.progress;
+  return `
+  <div class="scr-rafale">
+    <div class="hdr">
+      <div class="hdr-row">${back}<span class="hdr-count">${n} photo${n > 1 ? 's' : ''}</span></div>
+      <h2>Photos en rafale</h2>
+      <div class="hdr-sub">Prenez toutes vos photos sans choisir de composante. À la fin, l'IA proposera une association que vous confirmerez.</div>
+    </div>
+    <div class="rafale-body">
+      <button class="rafale-shoot" data-action="rafale-camera" ${!state.online ? 'disabled' : ''}>
+        <i data-lucide="camera"></i><span>Prendre une photo</span>
+      </button>
+      <button class="link-btn rafale-gallery" data-action="rafale-gallery" ${!state.online ? 'disabled' : ''}><i data-lucide="images"></i>Importer depuis la galerie</button>
+      ${enCours ? `<div class="rafale-status"><i data-lucide="loader-2" class="spin"></i>Envoi de ${enCours} photo${enCours > 1 ? 's' : ''}…</div>` : ''}
+      ${thumbs ? `<div class="rafale-grid">${thumbs}</div>` : `<div class="empty-state">Aucune photo pour l'instant.</div>`}
+    </div>
+    <div class="fiche-bottom">
+      <button class="btn-cta" data-action="rafale-associer" ${!n || busy || r.associating || !state.online ? 'disabled' : ''}>
+        <i data-lucide="${r.associating ? 'loader-2' : 'sparkles'}" class="${r.associating ? 'spin' : ''}"></i>${r.associating
+          ? `Analyse IA… ${prog ? prog.done + '/' + prog.total : ''}`
+          : (n && r.photos.every(p => p.suggested_at) ? 'Revoir les associations' : 'Photos terminées — associer avec l’IA')}
+      </button>
+    </div>
+  </div>`;
+}
+
 function syntheseHtml() {
   const st = computeStats();
   const missing = state.components.filter(c => !c.done);
@@ -1502,6 +1889,8 @@ function syntheseHtml() {
     </div>
     <div class="synthese-body">
       <div class="verify-banner"><div class="icon"><i data-lucide="check"></i></div><div class="txt"><b>${st.done} composante${st.done !== 1 ? 's' : ''} documentée${st.done !== 1 ? 's' : ''}</b> sur ${st.total}${st.critical ? ` · <b>${st.critical}</b> en entretien ou remplacement requis` : ''}</div></div>
+
+      ${rafaleSyntheseHtml()}
 
       ${missing.length ? `
       <div class="coverage-card">
@@ -1558,6 +1947,14 @@ function onRootClick(e) {
     case 'go-immeuble': state.screen = 'immeuble'; render(); break;
     case 'go-liste': state.screen = 'liste'; render(); break;
     case 'go-synth': state.screen = 'synthese'; render(); break;
+    case 'go-rafale': openRafale(); break;
+    case 'rafale-close': closeRafale(); break;
+    case 'rafale-camera': triggerRafaleInput(true); break;
+    case 'rafale-gallery': triggerRafaleInput(false); break;
+    case 'rafale-del': e.stopPropagation(); deleteRafalePhoto(t.dataset.id); break;
+    case 'rafale-associer': associerRafale(); break;
+    case 'rafale-reprendre': state.rafale.revue = false; render(); break;
+    case 'rafale-confirmer': confirmerRafale(); break;
     case 'open-fiche': openFiche(t.dataset.id); break;
     case 'filter': state.filter = t.dataset.filter; render(); break;
     case 'add-photo': triggerPhotoInput(); break;
@@ -1611,7 +2008,9 @@ function onRootInput(e) {
 
 function onRootChange(e) {
   const t = e.target;
-  if (t.matches && t.matches('[data-role="photo-file-input"]')) onPhotoFileChange(e);
+  if (!t || !t.matches) return;
+  if (t.matches('[data-role="photo-file-input"]')) onPhotoFileChange(e);
+  else if (t.matches('[data-role="rafale-select"]')) { state.rafale.selections[t.dataset.id] = t.value; render(); }
 }
 
 function onRootFocusout(e) {

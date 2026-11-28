@@ -133,3 +133,21 @@ CREATE TABLE redactions (
 
 CREATE INDEX idx_redactions_banque    ON redactions(company_id, valide, uniformat_code);
 CREATE INDEX idx_redactions_component ON redactions(component_id);
+
+-- Photos prises en rafale pendant la visite, pas encore rattachées à une
+-- composante. L'IA propose une composante (suggested_*), l'ingénieur confirme ;
+-- la photo passe alors dans `photos` avec le même id et la même clé R2.
+-- Le worker crée aussi cette table à la volée (CREATE … IF NOT EXISTS).
+CREATE TABLE photos_rafale (
+  id                     TEXT PRIMARY KEY,
+  dossier_id             TEXT NOT NULL REFERENCES dossiers(id) ON DELETE CASCADE,
+  r2_key                 TEXT NOT NULL,
+  created_by             TEXT REFERENCES users(id),
+  suggested_component_id TEXT,
+  suggestion_confiance   INTEGER,   -- 0-100
+  suggestion_raison      TEXT,
+  suggested_at           TEXT,      -- NULL : pas encore analysée par l'IA
+  created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE INDEX idx_photos_rafale_dossier ON photos_rafale(dossier_id);
