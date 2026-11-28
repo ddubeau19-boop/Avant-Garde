@@ -224,6 +224,7 @@ const state = {
   redactionError: null,
   redactionMissing: false, // l'endpoint n'existe pas encore (404)
   redactionCache: {},      // id de composante -> rédaction déjà servie
+  fb: { compId: null, open: {}, draft: {}, busy: {}, msg: {} }, // commentaires à l'IA, par section (clé)
   attentionOpen: false,    // section « attention spéciale » inactive dépliée
   attn: { compId: null, liste: [], redige: {}, erreur: null, sauve: '[]' }, // attentions spéciales de la composante révisée
   banqueDirty: false,      // un texte vient d'être versé à la banque
@@ -4037,6 +4038,141 @@ function onSecTextInput(el) {
   }, 200);
 }
 
+// ---- Commentaires à l'IA ----
+// L'ingénieur écrit ou dicte ce qu'il veut changer dans une section ; l'IA la
+// réécrit (POST /api/components/:id/redaction/reviser) et le paragraphe est
+// remplacé. Rien n'est enregistré avant « Confirmer », comme une correction
+// faite à la main. Tout se fait dans le DOM, sans render() : un re-rendu
+// effacerait les corrections en cours dans les autres paragraphes.
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+let fbDictee = null; // { rec, cle, idx, base }
+function fbEtat() {
+  const comp = orderedComponents()[state.reviewIdx];
+  const id = comp ? comp.id : null;
+  if (state.fb.compId !== id) state.fb = { compId: id, open: {}, draft: {}, busy: {}, msg: {} };
+  return state.fb;
+}
+function fbOuvert(cle) { return !!fbEtat().open[cle]; }
+function commentaireIAHtml(cle, i) {
+  const f = fbEtat();
+  const enCours = !!f.busy[cle];
+  const dicte = fbDictee && fbDictee.cle === cle;
+  const msg = f.msg[cle];
+  return `<div class="rvia-fb" id="secFb_${i}" data-cle="${escapeHtml(cle)}" style="${f.open[cle] ? '' : 'display:none'}">
+    <div class="rvia-fb-k"><i data-lucide="sparkles" style="width:12px;height:12px"></i>Commentaire à l'IA <span>écrivez ou dictez ce qu'il faut changer</span></div>
+    <textarea class="rvia-fb-text" id="secFbText_${i}" data-role="fb-text" data-cle="${escapeHtml(cle)}" data-idx="${i}" rows="2" placeholder="ex. Préciser que le gazon est clairsemé côté nord et retirer la phrase sur les puisards." ${enCours ? 'disabled' : ''}>${escapeHtml(f.draft[cle] || '')}</textarea>
+    <div class="rvia-fb-actions">
+      <button class="rvia-fb-mic ${dicte ? 'on' : ''}" data-action="fb-mic" data-idx="${i}" ${SpeechRec ? '' : 'disabled'} title="${SpeechRec ? (dicte ? 'Arrêter la dictée' : 'Dicter le commentaire') : 'La dictée vocale n\'est pas offerte par ce navigateur (utilisez Chrome, Edge ou Safari).'}"><i data-lucide="${dicte ? 'square' : 'mic'}" style="width:13px;height:13px"></i><span>${dicte ? 'Arrêter' : 'Dicter'}</span></button>
+      <span class="rvia-fb-msg ${msg && msg.err ? 'err' : ''}" id="secFbMsg_${i}">${msg ? escapeHtml(msg.t) : ''}</span>
+      <button class="rvia-fb-apply" data-action="fb-apply" data-idx="${i}" ${enCours ? 'disabled' : ''}><i data-lucide="${enCours ? 'loader-2' : 'wand-sparkles'}" class="${enCours ? 'spin' : ''}" style="width:13px;height:13px"></i><span>${enCours ? 'Réécriture…' : 'Appliquer avec l\'IA'}</span></button>
+    </div>
+  </div>`;
+}
+// Redessine seulement le panneau d'une section (état du micro, attente…).
+function fbRafraichir(idx) {
+  const panel = document.getElementById(`secFb_${idx}`);
+  if (!panel) return;
+  const cle = panel.getAttribute('data-cle');
+  const ta = document.getElementById(`secFbText_${idx}`);
+  if (ta && !ta.disabled) fbEtat().draft[cle] = ta.value;
+  const tmp = document.createElement('div');
+  tmp.innerHTML = commentaireIAHtml(cle, idx);
+  const neuf = tmp.firstElementChild;
+  neuf.style.display = panel.style.display;
+  panel.replaceWith(neuf);
+  if (window.lucide) lucide.createIcons();
+}
+function fbToggle(btn) {
+  const idx = btn.getAttribute('data-idx');
+  const panel = document.getElementById(`secFb_${idx}`);
+  if (!panel) return;
+  const cle = panel.getAttribute('data-cle');
+  const ouvrir = panel.style.display === 'none';
+  panel.style.display = ouvrir ? '' : 'none';
+  fbEtat().open[cle] = ouvrir;
+  btn.classList.toggle('on', ouvrir);
+  if (ouvrir) { const ta = document.getElementById(`secFbText_${idx}`); if (ta) ta.focus(); }
+  else if (fbDictee && fbDictee.cle === cle) fbDictee.rec.stop();
+}
+function fbMic(btn) {
+  const idx = btn.getAttribute('data-idx');
+  const panel = document.getElementById(`secFb_${idx}`);
+  const ta = document.getElementById(`secFbText_${idx}`);
+  if (!SpeechRec || !panel || !ta) return;
+  const cle = panel.getAttribute('data-cle');
+  if (fbDictee) {
+    const memeSection = fbDictee.cle === cle;
+    fbDictee.rec.stop();
+    if (memeSection) return;
+  }
+  const rec = new SpeechRec();
+  rec.lang = 'fr-CA';
+  rec.continuous = true;
+  rec.interimResults = true;
+  const base = ta.value.trim();
+  const d = { rec, cle, idx, base };
+  rec.onresult = (e) => {
+    let txt = '';
+    for (let k = 0; k < e.results.length; k++) txt += e.results[k][0].transcript;
+    const champ = document.getElementById(`secFbText_${d.idx}`);
+    const val = (d.base ? d.base + ' ' : '') + txt.trim();
+    fbEtat().draft[cle] = val;
+    if (champ) champ.value = val;
+  };
+  rec.onerror = (e) => {
+    const refus = e && (e.error === 'not-allowed' || e.error === 'service-not-allowed');
+    if (e && e.error === 'no-speech') return;
+    fbEtat().msg[cle] = { t: refus ? 'Accès au micro refusé par le navigateur.' : 'La dictée a échoué. Réessayez ou écrivez le commentaire.', err: true };
+  };
+  rec.onend = () => {
+    if (fbDictee === d) fbDictee = null;
+    fbRafraichir(d.idx);
+  };
+  fbDictee = d;
+  fbEtat().msg[cle] = { t: 'Parlez… cliquez sur Arrêter quand vous avez fini.' };
+  try { rec.start(); } catch (e) { fbDictee = null; fbEtat().msg[cle] = { t: 'La dictée n\'a pas pu démarrer.', err: true }; }
+  fbRafraichir(idx);
+}
+async function fbAppliquer(btn) {
+  const idx = btn.getAttribute('data-idx');
+  const panel = document.getElementById(`secFb_${idx}`);
+  const ta = document.getElementById(`secFbText_${idx}`);
+  const textEl = document.getElementById(`secText_${idx}`);
+  if (!panel || !ta || !textEl) return;
+  const cle = panel.getAttribute('data-cle');
+  if (fbDictee && fbDictee.cle === cle) fbDictee.rec.stop();
+  const commentaire = ta.value.trim();
+  const f = fbEtat();
+  f.draft[cle] = ta.value;
+  if (!commentaire) { f.msg[cle] = { t: 'Écrivez ou dictez d\'abord ce qu\'il faut changer.', err: true }; fbRafraichir(idx); return; }
+  const comp = orderedComponents()[state.reviewIdx];
+  if (!comp) return;
+  f.busy[cle] = true;
+  f.msg[cle] = null;
+  fbRafraichir(idx);
+  let resultat = null, erreur = null;
+  try {
+    resultat = await apiJson(`/api/components/${comp.id}/redaction/reviser`, {
+      method: 'POST', body: JSON.stringify({ cle, texte: textEl.textContent, commentaire }),
+    });
+  } catch (e) { erreur = e.message || 'La révision par l\'IA a échoué.'; }
+  // L'ingénieur a pu changer de composante pendant l'appel.
+  if (state.fb !== f) return;
+  f.busy[cle] = false;
+  const el = document.getElementById(`secText_${idx}`);
+  if (!erreur && resultat && resultat.texte && el) {
+    el.textContent = resultat.texte;
+    const sec = state.redaction && Array.isArray(state.redaction.sections) ? state.redaction.sections.find(x => x.cle === cle) : null;
+    if (sec) sec.texte_revise = resultat.texte;
+    f.draft[cle] = '';
+    f.msg[cle] = { t: 'Texte réécrit. Relisez-le (« Modifications » montre l\'écart avec la version de l\'IA).' };
+    onSecTextInput(el);
+  } else {
+    f.msg[cle] = { t: erreur || 'Aucun texte reçu.', err: true };
+  }
+  fbRafraichir(idx);
+}
+
 function redactionTableHtml(tbl) {
   if (!tbl || !Array.isArray(tbl.entetes) || !Array.isArray(tbl.lignes)) return '';
   return `<div class="rvia-table-wrap">
@@ -4056,16 +4192,21 @@ function redactionSectionHtml(sec, i) {
   const titre = (sec && sec.titre) || '';
   const color = inactive ? 'var(--ink-400)' : (cle === 'attention' ? 'var(--accent-press)' : 'var(--orange)');
   const texte = (sec && sec.texte) || '';
+  // Une réécriture demandée à l'IA est affichée, mais l'original reste la
+  // référence du bouton « Modifications » et de la détection des corrections.
+  const affiche = (sec && sec.texte_revise) || texte;
   return `
   <div class="rvia-section ${inactive ? 'inactive' : ''} ${collapsed ? 'collapsed' : ''}">
     <div class="rvia-section-head" style="color:${color}">
       <i data-lucide="${icon}"></i><span>${escapeHtml(titre)}</span>
       ${inactive ? `<span class="rvia-inactive-tag">inactive</span>
       <button class="rvia-section-toggle" data-action="toggle-attention">${state.attentionOpen ? 'Masquer' : 'Afficher'}</button>` : ''}
+      <button class="rvia-fb-toggle ${fbOuvert(cle) ? 'on' : ''}" data-action="fb-toggle" data-idx="${i}" title="Commenter ce texte pour que l'IA le modifie"><i data-lucide="message-square-text" style="width:12px;height:12px"></i><span>Commenter</span></button>
       <button class="rvia-diff-toggle" data-action="toggle-diff" data-idx="${i}" title="Comparer avec le texte généré par l'IA"><i data-lucide="eye" style="width:12px;height:12px"></i><span class="lbl">Modifications</span></button>
     </div>
-    <p class="rvia-section-text" id="secText_${i}" contenteditable="true" data-sec-text data-sec-cle="${escapeHtml(cle)}" data-sec-title="${escapeHtml(titre)}" data-sec-original="${escapeHtml(texte)}">${escapeHtml(texte)}</p>
+    <p class="rvia-section-text" id="secText_${i}" contenteditable="true" data-sec-text data-sec-cle="${escapeHtml(cle)}" data-sec-title="${escapeHtml(titre)}" data-sec-original="${escapeHtml(texte)}">${escapeHtml(affiche)}</p>
     <div class="rvia-diff" id="secDiff_${i}" style="display:none"></div>
+    ${commentaireIAHtml(cle, i)}
     ${redactionTableHtml(sec && sec.tableau)}
   </div>`;
 }
@@ -4246,6 +4387,7 @@ function initEvents() {
     else if (t.matches('[data-role="login-email"]')) state.loginEmail = t.value;
     else if (t.matches('[data-role="login-password"]')) state.loginPassword = t.value;
     else if (t.matches('[data-sec-text]')) onSecTextInput(t);
+    else if (t.matches('[data-role="fb-text"]')) fbEtat().draft[t.getAttribute('data-cle')] = t.value;
     else if (bib.input(t)) return;
     else if (state.screen === 'modeles' && modeles.input(t)) return;
     else if (t.matches('[data-role="equipe-name"]')) equipe.form.name = t.value;
@@ -4620,6 +4762,15 @@ function initEvents() {
         if (lbl) lbl.textContent = opening ? 'Masquer' : 'Modifications';
         break;
       }
+      case 'fb-toggle':
+        fbToggle(btn);
+        break;
+      case 'fb-mic':
+        fbMic(btn);
+        break;
+      case 'fb-apply':
+        fbAppliquer(btn);
+        break;
       case 'retry-redaction':
         loadRedactionForCurrent({ force: true });
         break;

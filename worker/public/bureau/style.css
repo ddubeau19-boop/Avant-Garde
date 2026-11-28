@@ -560,6 +560,34 @@ button { font-family: inherit; }
 .rvia-diff-empty { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-400); }
 .rvia-diff-text ins { text-decoration: none; background: var(--green-wash); color: var(--green); border-radius: 3px; padding: 0 1px; }
 .rvia-diff-text del { text-decoration: line-through; background: var(--orange-wash); color: var(--accent-press); border-radius: 3px; padding: 0 1px; opacity: .8; }
+/* commentaires à l'IA : écrits ou dictés, l'IA réécrit la section */
+.rvia-fb-toggle {
+  margin-left: auto; border: 1.5px solid var(--ink-200); background: #fff; color: var(--ink-500); font-family: var(--font-body);
+  font-size: 10.5px; font-weight: 600; padding: 3px 9px 3px 8px; border-radius: 999px; cursor: pointer; display: flex; align-items: center; gap: 4px;
+}
+.rvia-fb-toggle + .rvia-diff-toggle { margin-left: 6px; }
+.rvia-section.inactive .rvia-fb-toggle { margin-left: 8px; }
+.rvia-fb-toggle.on { border-color: var(--orange); background: var(--orange-wash); color: var(--accent-press); }
+.rvia-section.collapsed .rvia-fb-toggle, .rvia-section.collapsed .rvia-fb { display: none !important; }
+.rvia-fb { margin: 8px 0 0; padding: 10px 11px; border-radius: 8px; background: var(--ink-050); border: 1px dashed var(--ink-200); }
+.rvia-fb-k { display: flex; align-items: center; gap: 5px; font-family: var(--font-mono); font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--accent-press); margin-bottom: 6px; }
+.rvia-fb-k span { color: var(--ink-400); text-transform: none; letter-spacing: 0; font-family: var(--font-body); font-size: 11px; margin-left: 4px; }
+.rvia-fb-text {
+  width: 100%; box-sizing: border-box; resize: vertical; min-height: 54px; border: 1.5px solid var(--ink-200); border-radius: 8px; background: #fff;
+  font-family: var(--font-body); font-size: 13px; line-height: 1.5; color: var(--ink-800); padding: 7px 9px;
+}
+.rvia-fb-text:focus { outline: none; border-color: var(--orange); }
+.rvia-fb-actions { display: flex; align-items: center; gap: 8px; margin-top: 7px; flex-wrap: wrap; }
+.rvia-fb-mic, .rvia-fb-apply {
+  border: 1.5px solid var(--ink-200); background: #fff; color: var(--ink-600); font-family: var(--font-body); font-size: 11.5px; font-weight: 600;
+  padding: 5px 11px; border-radius: 999px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+}
+.rvia-fb-mic.on { border-color: #d92d20; background: #fef3f2; color: #b42318; animation: fbPulse 1.4s ease-in-out infinite; }
+@keyframes fbPulse { 50% { box-shadow: 0 0 0 4px rgba(217,45,32,.15); } }
+.rvia-fb-apply { margin-left: auto; border-color: var(--orange); background: var(--orange); color: #fff; }
+.rvia-fb-mic:disabled, .rvia-fb-apply:disabled { opacity: .5; cursor: not-allowed; animation: none; }
+.rvia-fb-msg { font-size: 11.5px; color: var(--ink-500); flex: 1; min-width: 120px; }
+.rvia-fb-msg.err { color: var(--accent-press); }
 .rvia-table-wrap { margin-top: 10px; overflow-x: auto; border: 1px solid var(--ink-200); border-radius: 10px; }
 .rvia-table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
 .rvia-table th, .rvia-table td { padding: 8px 11px; text-align: left; border-bottom: 1px solid var(--line-soft); white-space: nowrap; }

@@ -6677,6 +6677,61 @@ Réponds uniquement par le paragraphe.`;
     return c.json({ error: "La rédaction par l'IA a échoué. Réessayez dans un instant." }, 502);
   }
 });
+// L'ingénieur commente une section du texte (écrit ou dicté) et l'IA la
+// réécrit en conséquence. Rien n'est enregistré : le texte revient dans le
+// paragraphe, où l'ingénieur le relit (bouton « Modifications ») avant de
+// confirmer la composante, comme pour une correction faite à la main.
+const SECTIONS_REVISABLES = { etat: "ÉTAT DE L'ACTIF", duree_vie: "DURÉE DE VIE ET REMPLACEMENT", entretien: "COMMENTAIRES D'ENTRETIEN", attention: "ATTENTION SPÉCIALE" };
+components.post("/:id/redaction/reviser", async (c) => {
+  const component = await getOwnedComponent(c, c.req.param("id"));
+  if (!component) return c.json({ error: "composante introuvable" }, 404);
+  const body2 = await c.req.json().catch(() => ({}));
+  const cle = String(body2.cle ?? "");
+  const texte = String(body2.texte ?? "").replace(/\r/g, "").trim().slice(0, 8000);
+  const commentaire = String(body2.commentaire ?? "").trim().slice(0, 3000);
+  if (!SECTIONS_REVISABLES[cle]) return c.json({ error: "section inconnue" }, 400);
+  if (!commentaire) return c.json({ error: "commentaire requis" }, 400);
+  const apiKey = c.env.ANTHROPIC_API_KEY;
+  if (!apiKey) return c.json({ error: "La rédaction par l'IA n'est pas configurée sur cette plateforme." }, 503);
+  const dossier = await c.env.DB.prepare("SELECT * FROM dossiers WHERE id = ?1").bind(component.dossier_id).first();
+  const prompt = `Tu révises, pour un rapport d'étude du fonds de prévoyance (Québec), la sous-section
+« ${SECTIONS_REVISABLES[cle]} » de la fiche d'une composante, à la demande de l'ingénieur
+qui l'a relue.
+
+${JARGON_STYLE_GUIDE}
+
+CE QUE TU FAIS :
+- Applique fidèlement le commentaire de l'ingénieur (ajout, retrait, reformulation, ton, longueur…).
+- Garde tel quel tout ce que le commentaire ne vise pas : mêmes phrases, même ordre, mêmes paragraphes.
+- Si le commentaire apporte un fait (matériau, date, localisation, quantité, défaut…), intègre-le :
+  l'ingénieur en est la source. N'invente rien d'autre — aucun fait, chiffre, coût, année ni cause
+  qui ne soit dans le texte actuel, le commentaire ou les faits de la composante ci-dessous.
+- Si le texte actuel est vide, rédige la sous-section à partir du commentaire et des faits.
+- Voix « nous » de firme, registre professionnel, français du Québec.
+- Paragraphes séparés par une ligne vide, comme le texte actuel. Aucun titre, aucune puce, aucun gras,
+  aucune note interne, aucun « ??? ».
+
+COMPOSANTE :
+${faitsElement(component, dossier, ligneDureeVie(component, dossier))}
+
+TEXTE ACTUEL DE LA SOUS-SECTION :
+${texte || "(vide)"}
+
+COMMENTAIRE DE L'INGÉNIEUR :
+${commentaire}
+
+Réponds uniquement par le texte révisé de la sous-section, sans préambule ni guillemets.`;
+  try {
+    const brut = await callClaude(apiKey, { content: prompt, maxTokens: 3000 });
+    // Le filtre des notes internes travaille à la phrase et recolle tout :
+    // on l'applique paragraphe par paragraphe pour garder la mise en page.
+    const revise = brut.replace(/\r/g, "").split(/\n\s*\n/).map(sansNotesInternes).filter(Boolean).join("\n\n");
+    if (revise.length < 20) return c.json({ error: "L'IA n'a pas produit de texte utilisable. Reformulez le commentaire ou corrigez à la main." }, 502);
+    return c.json({ texte: revise });
+  } catch {
+    return c.json({ error: "La révision par l'IA a échoué. Réessayez dans un instant." }, 502);
+  }
+});
 // État de la banque, pour que la firme voie ce qu'elle a accumulé.
 components.get("/banque/etat", async (c) => {
   const user = await getCurrentUser(c);
