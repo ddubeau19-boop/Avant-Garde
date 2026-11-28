@@ -72,6 +72,7 @@ CREATE TABLE components (
   confirmed      INTEGER NOT NULL DEFAULT 0,
   rating         INTEGER,   -- 1 Bon · 2 Entretien normal · 3 Entretien requis · 4 Remplacement requis
   r_flag         INTEGER NOT NULL DEFAULT 0,
+  travaux_reportes INTEGER NOT NULL DEFAULT 0,  -- travaux majeurs reportés ou rejetés (selon l'administration)
   observation    TEXT,
   cause_possible TEXT,
   delai_suggere  TEXT,

@@ -1957,6 +1957,11 @@ function ficheHtml() {
 
       ${obsFieldHtml('consequencesInput', 'comp-textarea', 'consequences', 'Conséquences additionnelles', c.consequences, 'Si rien n’est fait…')}
 
+      <label class="check-row">
+        <input type="checkbox" data-role="comp-check" data-field="travaux_reportes" ${c.travaux_reportes ? 'checked' : ''}>
+        <span><span class="t">Travaux majeurs reportés ou rejetés</span><span class="s">Selon l'administration, des travaux majeurs ou projets importants ont été reportés ou rejetés pour cet élément.</span></span>
+      </label>
+
       <div class="sec-head" style="margin-top:26px">
         <span class="section-lbl" style="margin:0">Précisions</span>
         <button class="link-btn" data-action="toggle-facets">${state.facetsOpen ? 'Masquer' : 'Préciser'}</button>
@@ -2193,6 +2198,7 @@ function onRootChange(e) {
   const t = e.target;
   if (t.matches && t.matches('[data-role="photo-file-input"]')) onPhotoFileChange(e);
   else if (t.matches && t.matches('[data-role="quick-photo-input"]')) onQuickPhotoChange(e);
+  else if (t.matches && t.matches('[data-role="comp-check"]')) saveCompField(t.dataset.field, t.checked ? 1 : 0, { force: true });
 }
 
 function onRootFocusout(e) {
