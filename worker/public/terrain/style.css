@@ -515,3 +515,67 @@ input, textarea { font-family: var(--font-body); }
 .cam-terminer { justify-self: end; border: 0; border-radius: 22px; padding: 11px 16px; font-weight: 700; font-size: 14px; background: var(--orange, #ff5a1f); color: #fff; cursor: pointer; }
 .cam-terminer:disabled { background: rgba(255,255,255,.25); color: rgba(255,255,255,.7); }
 .photo-add:disabled { opacity: .6; }
+
+/* ---------- photos en rafale ---------- */
+.nav-card .icon.accent { background: var(--orange); }
+.btn-rafale {
+  flex: none; width: 54px; border: 1.5px solid var(--ink-200); background: #fff; color: var(--ink); border-radius: 999px;
+  cursor: pointer; display: flex; align-items: center; justify-content: center; position: relative;
+}
+.btn-rafale i { width: 19px; height: 19px; }
+.btn-rafale .n {
+  position: absolute; top: -4px; right: -4px; min-width: 19px; height: 19px; padding: 0 5px; border-radius: 999px;
+  background: var(--orange); color: #fff; font-family: var(--font-mono); font-size: 10px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+}
+.scr-rafale { padding: 0 0 20px; }
+.rafale-body { padding: 18px 20px 30px; }
+.rafale-shoot {
+  width: 100%; min-height: 112px; border: 1.5px dashed var(--orange); background: var(--orange-wash); color: var(--orange);
+  border-radius: 16px; cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  font-weight: 700; font-size: 15px;
+}
+.rafale-shoot i { width: 30px; height: 30px; }
+.rafale-shoot:disabled, .rafale-galerie:disabled { opacity: .5; cursor: default; }
+.rafale-galerie {
+  display: flex; align-items: center; gap: 6px; margin: 14px auto 0; border: none; background: none; padding: 6px; cursor: pointer;
+  font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--orange);
+}
+.rafale-galerie i { width: 14px; height: 14px; }
+.rafale-note { margin-top: 12px; font-size: 12.5px; color: var(--ink-500); text-align: center; }
+.rafale-titre { margin-top: 24px; }
+.rafale-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px; }
+.rafale-thumb { position: relative; aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: var(--ink-100); display: flex; align-items: center; justify-content: center; }
+.rafale-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.rafale-thumb.loading > i { width: 18px; height: 18px; color: var(--ink-400); animation: spin 1s linear infinite; }
+.rafale-thumb .etat { position: relative; width: 28px; height: 28px; border-radius: 999px; background: rgba(0,0,0,.5); color: #fff; display: flex; align-items: center; justify-content: center; }
+.rafale-thumb .etat i { width: 15px; height: 15px; }
+.rafale-thumb.echec img { opacity: .55; }
+.rafale-thumb.echec .etat { background: var(--orange); }
+.rafale-thumb.big { flex: none; width: 96px; height: 96px; aspect-ratio: auto; }
+.rafale-del {
+  position: absolute; top: 5px; right: 5px; width: 24px; height: 24px; border-radius: 999px; border: none;
+  background: rgba(0,0,0,.55); color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0;
+}
+.rafale-del i { width: 13px; height: 13px; }
+.rafale-card { display: flex; gap: 12px; border: 1px solid var(--ink-200); border-radius: 14px; padding: 11px; margin-bottom: 11px; background: #fff; }
+.rafale-card-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.rafale-badge {
+  display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: .04em; padding: 3px 8px; border-radius: 999px;
+}
+.rafale-badge i { width: 11px; height: 11px; }
+.rafale-badge.ok { background: var(--green-wash); color: var(--green); }
+.rafale-badge.low { background: var(--orange-wash); color: var(--orange); }
+.rafale-badge.none { background: var(--ink-100); color: var(--ink-500); }
+.rafale-badge.edit { background: var(--ink); color: #fff; }
+.rafale-sug { font-size: 13px; color: var(--ink); line-height: 1.3; }
+.rafale-raison { font-size: 12px; color: var(--ink-500); line-height: 1.4; }
+.rafale-select {
+  width: 100%; margin-top: 2px; border: 1.5px solid var(--ink-200); border-radius: 10px; padding: 9px 10px;
+  font-family: var(--font-body); font-size: 13px; background: #fff; color: var(--ink-500);
+}
+.rafale-select.on { border-color: var(--ink); color: var(--ink); font-weight: 600; }
+.rafale-autres { display: flex; flex-wrap: wrap; gap: 6px; }
+.rafale-synth { border-color: var(--ink); }
+.rafale-synth .coverage-hdr .row i { color: var(--ink); }
