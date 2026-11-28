@@ -15,7 +15,7 @@ on:
 # dans le désordre et qu'un vieux « vert » vienne valider un état dépassé.
 concurrency:
   group: ci-${{ github.ref }}
-    cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -86,7 +86,7 @@ jobs:
           echo "::warning::Commit poussé directement sur ${{ github.ref_name }} sans passer par une pull request."
           echo "Activez la protection de branche pour que ce chemin soit fermé, pas seulement signalé."
 
-            deploiement:
+  deploiement:
     name: Déploiement en production
     needs: verification
     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch

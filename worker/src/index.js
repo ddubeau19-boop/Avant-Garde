@@ -4067,7 +4067,8 @@ components.patch("/:id", async (c) => {
     "emplacement",
     "variante",
     "attributs",
-    "parent_id"
+    "parent_id",
+    "zones"
   ]) {
     if (key in body2) {
       fields.push(`${key} = ?${fields.length + 1}`);
@@ -4076,9 +4077,18 @@ components.patch("/:id", async (c) => {
   }
   if (fields.length === 0) return c.json({ error: "aucun champ à mettre à jour" }, 400);
   values.push(id);
-  await c.env.DB.prepare(
+  const majComposante = () => c.env.DB.prepare(
     `UPDATE components SET ${fields.join(", ")}, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?${values.length}`
   ).bind(...values).run();
+  try {
+    await majComposante();
+  } catch (err) {
+    // La colonne zones (zones de visite saisies à la main) est arrivée après la
+    // production : une base qui ne l'a pas encore la reçoit au premier usage.
+    if (!("zones" in body2) || !/no such column: zones/.test(String(err?.message ?? err))) throw err;
+    await c.env.DB.prepare("ALTER TABLE components ADD COLUMN zones TEXT").run();
+    await majComposante();
+  }
   const component = await c.env.DB.prepare("SELECT * FROM components WHERE id = ?1").bind(id).first();
   return c.json(component);
 });
@@ -4113,7 +4123,10 @@ components.post("/:id/photos", async (c) => {
   const file = form.get("file");
   if (!(file instanceof File)) return c.json({ error: "champ 'file' requis" }, 400);
   const existing = await c.env.DB.prepare("SELECT COUNT(*) AS n FROM photos WHERE component_id = ?1").bind(componentId).first();
-  const tag = TAG_ORDER[existing?.n ?? 0] ?? `Photo ${(existing?.n ?? 0) + 1}`;
+  const tagBase = TAG_ORDER[existing?.n ?? 0] ?? `Photo ${(existing?.n ?? 0) + 1}`;
+  // Photo prise pendant la visite d'une unité : le numéro suit dans l'étiquette.
+  const unite = String(form.get("unite") ?? "").replace(/[^\p{L}\p{N} \-]/gu, "").trim().slice(0, 20);
+  const tag = unite ? `${tagBase} · Unité ${unite}` : tagBase;
   const id = `pho_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
   const ext = file.type === "image/png" ? "png" : "jpg";
   const r2Key = `photos/${componentId}/${id}.${ext}`;
