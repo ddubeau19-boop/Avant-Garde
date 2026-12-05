@@ -1,0 +1,130 @@
+name: Application Android
+
+# Compile l'APK « Inspection terrain » (dossier mobile/) et le publie dans la
+# release « android-latest », d'où on le télécharge directement sur le
+# téléphone : https://github.com/<dépôt>/releases/tag/android-latest
+#
+# L'APK ouvre https://pga.stratege.io/terrain/ : les écrans viennent du site
+# déployé. Il ne faut le recompiler que si mobile/ change (permissions,
+# extensions natives, icône), pas à chaque modification de l'app web.
+on:
+  push:
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write   # créer la release et y déposer l'APK
+
+jobs:
+  apk:
+    name: Compiler l'APK
+    runs-on: ubuntu-latest
+    env:
+      APP_VERSION_CODE: ${{ github.run_number }}
+      APP_VERSION_NAME: 1.0.${{ github.run_number }}
+      HAS_KEYSTORE_SECRET: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Dépendances et synchronisation Capacitor
+        working-directory: mobile
+        run: |
+          npm ci
+          npx cap sync android
+
+      # Une clé de signature qui ne change pas : sinon Android refuse
+      # d'installer la nouvelle version par-dessus l'ancienne.
+      # 1) Si les secrets ANDROID_KEYSTORE_* existent, on les prend (recommandé).
+      # 2) Sinon, une clé générée une fois et conservée dans le cache Actions.
+      #    GitHub vide un cache inutilisé depuis 7 jours : il faudrait alors
+      #    désinstaller l'app avant d'installer la suivante.
+      - name: Clé de signature depuis les secrets
+        id: secret-key
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        if: env.HAS_KEYSTORE_SECRET == 'true'
+        run: |
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/terrain.keystore"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Clé de signature depuis le cache
+        if: steps.secret-key.outputs.ok != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android-signing
+          key: android-signing-terrain-v1
+
+      - name: Préparer la clé
+        env:
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ "${{ steps.secret-key.outputs.ok }}" = "true" ]; then
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/terrain.keystore" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${KEY_PASS:-$KS_PASS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${KEY_ALIAS:-terrain}" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          mkdir -p ~/.android-signing
+          if [ ! -f ~/.android-signing/terrain.keystore ]; then
+            echo "::warning::Aucune clé dans les secrets ni dans le cache : nouvelle clé générée. Voir mobile/README.md pour la rendre permanente."
+            openssl rand -hex 24 > ~/.android-signing/password
+            keytool -genkeypair -keystore ~/.android-signing/terrain.keystore \
+              -storepass "$(cat ~/.android-signing/password)" -keypass "$(cat ~/.android-signing/password)" \
+              -alias terrain -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Inspection terrain, O=Condo Strategis, C=CA"
+          fi
+          PASS="$(cat ~/.android-signing/password)"
+          echo "::add-mask::$PASS"
+          echo "ANDROID_KEYSTORE_FILE=$HOME/.android-signing/terrain.keystore" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=$PASS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=terrain" >> "$GITHUB_ENV"
+
+      - name: Compiler
+        working-directory: mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/inspection-terrain.apk"
+          ls -l "$RUNNER_TEMP/inspection-terrain.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inspection-terrain-${{ env.APP_VERSION_NAME }}
+          path: ${{ runner.temp }}/inspection-terrain.apk
+
+      # Une seule release, toujours à jour : le lien de téléchargement ne change pas.
+      - name: Publier dans la release android-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES="Application Android « Inspection terrain », version $APP_VERSION_NAME (branche ${GITHUB_REF_NAME}, commit ${GITHUB_SHA::7}).
+
+          Sur le téléphone : touchez inspection-terrain.apk ci-dessous, ouvrez le fichier téléchargé et autorisez l'installation depuis le navigateur si Android le demande."
+          gh release delete android-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create android-latest "$RUNNER_TEMP/inspection-terrain.apk" \
+            --target "$GITHUB_SHA" \
+            --title "Inspection terrain — Android $APP_VERSION_NAME" \
+            --notes "$NOTES" \
+            --latest
