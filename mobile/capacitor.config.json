@@ -1,0 +1,31 @@
+{
+  "appId": "io.stratege.terrain",
+  "appName": "Inspection terrain",
+  "webDir": "www",
+  "server": {
+    "url": "https://pga.stratege.io/terrain/",
+    "androidScheme": "https",
+    "errorPath": "offline.html",
+    "allowNavigation": [
+      "pga.stratege.io"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 800,
+      "backgroundColor": "#FFFFFF",
+      "showSpinner": false
+    },
+    "StatusBar": {
+      "overlaysWebView": false,
+      "style": "LIGHT",
+      "backgroundColor": "#FFFFFF"
+    }
+  },
+  "appendUserAgent": "InspectionTerrainAndroid"
+}

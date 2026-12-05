@@ -1764,10 +1764,17 @@ async function downloadReport(kind) {
     const res = await apiFetch(`/api/dossiers/${state.dossier.id}/report.${kind}`);
     if (!res.ok) throw new Error("Le rapport n'est pas disponible pour le moment.");
     const blob = await res.blob();
+    const filename = `${slug(state.dossier.name)}-rapport.${kind}`;
+    // Dans l'application Android, un lien « download » ne fait rien : native.js
+    // écrit le fichier sur l'appareil et ouvre le menu de partage.
+    if (window.NativeApp && window.NativeApp.saveFile) {
+      await window.NativeApp.saveFile(blob, filename, `Rapport — ${state.dossier.name}`);
+      return;
+    }
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${slug(state.dossier.name)}-rapport.${kind}`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
